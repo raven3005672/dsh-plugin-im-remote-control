@@ -144,6 +144,7 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 2. 流式读取，超过 `MAX_IMAGE_BYTES`（10 MB）立即中止。
 3. `sniffImageMediaType()` 按字节识别 PNG/JPEG/GIF/WebP（不信 content-type）。
 4. 转 base64，作为 `{ type: 'image', mediaType, data, name }` 附在 prompt 的 content 里；宿主负责把字节提升成持久附件引用。
+5. 同时把图片落盘到 `$DSH_HOME/im-remote-control-inbox/`（0700/0600，7 天清理），并把路径写进中控的 prompt 备注；中控转发给执行会话时用 `dispatch.mjs --image <path>`。
 
 边界：单条最多 4 张（`MAX_IMAGES_PER_MESSAGE`），多出的在文本里留一条「超出上限」说明；单张失败/格式不支持也留说明，不静默丢图。模型不支持图片时宿主拒绝，插件回「当前会话模型不支持图片输入，请换用支持视觉的模型后重发」。
 
@@ -275,7 +276,8 @@ forward(chatId, label, request, next)
 - **鉴权**：`Authorization: Bearer <token>`；token 每次挂载随机生成，写 0600 文件，卸载只删自己写入的内容。
 - **chat 边界**：`chatId` 必须命中 `allowedChats`（无条件，不因空而放行）。
 - **校验**：body 必须是对象；`text` 非空；超过 64 KiB 返回 413；未知 session 由宿主拒绝。
-- **行为**：`sessionController.prompt(mode:'queue')`，登记 `requests`（`dispatched: true`、label、messageId）；成功 202。
+- **图片**：body 可选 `images: [{ mediaType?, data, name? }]`（base64）；最多 4 张、单张 ≤10 MB、总量 ≤16 MB。插件按字节嗅探格式，声明的 `mediaType` 必须一致；目标模型不支持图片时返回 400。
+- **行为**：`sessionController.prompt(mode:'queue')`，content 为 `[text, ...images]`，登记 `requests`（`dispatched: true`、label、messageId）；成功 202。
 - **中控零输出**：dispatch 成功后 120s 内，中控会话的回合结果被抑制（见 §5.4），执行会话的结果正常回帖并带 `【label】`。
 
 ## 10. 配置与设置页
@@ -308,7 +310,8 @@ forward(chatId, label, request, next)
 | 回帖文本上限 | 3500 字符 | 截断并标记 |
 | 引用路由 | 24h / 200 条 | 同 chat 才匹配 |
 | 消息去重 | 500 条 | 内存 LRU |
-| 图片 | 单张 10 MB、单条 4 张 | PNG/JPEG/GIF/WebP；超限/失败在文本里说明 |
+| 图片（入站） | 单张 10 MB、单条 4 张 | PNG/JPEG/GIF/WebP；超限/失败在文本里说明 |
+| 图片（dispatch） | 单张 10 MB、总量 16 MB、最多 4 张 | base64；目标模型必须支持 image |
 | dispatch 回执抑制 | 120s | 只作用于中控会话的非 quoted/dispatched 回合 |
 | 探测超时 | 10s | token / bot / 会话列表三次调用 |
 | 卡片按钮有效期 | 审批 120s / 提问 300s | 卡片 note 标注 |

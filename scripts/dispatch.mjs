@@ -1,22 +1,59 @@
 // Hand one task to another Session and return immediately.
 //
-//   node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label]
+//   node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] [--image <path> ...]
 //
 // The plugin owns the reply binding, so the executor's turn result is sent to
-// that chat automatically. Callers must NOT wait for it.
+// that chat automatically. Callers must NOT wait for it. Each `--image` is read,
+// sniffed, and sent as an image part; the target model must accept images.
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { discoverHost } from '../lib/platform.mjs'
+import { MAX_IMAGE_BYTES, sniffImageMediaType } from '../lib/images.js'
 
 const TOKEN_PATH = process.env.IMRC_TOKEN_PATH
   ?? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'im-remote-control.token')
 
-const [chatId, sessionId, text, label, messageId] = process.argv.slice(2)
+const argv = process.argv.slice(2)
+const imagePaths = []
+const positional = []
+for (let index = 0; index < argv.length; index += 1) {
+  if (argv[index] === '--image') {
+    const path = argv[index + 1]
+    if (!path) {
+      console.error('--image needs a file path')
+      process.exit(1)
+    }
+    index += 1
+    imagePaths.push(path)
+  } else {
+    positional.push(argv[index])
+  }
+}
+const [chatId, sessionId, text, label, messageId] = positional
 if (!chatId || !sessionId || !text) {
-  console.error('usage: node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id]')
+  console.error('usage: node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] [--image <path> ...]')
   process.exit(1)
 }
+const images = imagePaths.map((path) => {
+  let bytes
+  try {
+    bytes = readFileSync(path)
+  } catch (error) {
+    console.error(`cannot read image ${path}: ${String(error)}`)
+    process.exit(1)
+  }
+  if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) {
+    console.error(`image ${path} is empty or exceeds ${MAX_IMAGE_BYTES} bytes`)
+    process.exit(1)
+  }
+  const mediaType = sniffImageMediaType(bytes)
+  if (mediaType === undefined) {
+    console.error(`image ${path} is not PNG/JPEG/GIF/WebP`)
+    process.exit(1)
+  }
+  return { mediaType, data: bytes.toString('base64'), name: basename(path) }
+})
 if (!existsSync(TOKEN_PATH)) {
   console.error(`missing ${TOKEN_PATH} — restart DSH so the plugin writes its route token`)
   process.exit(1)
@@ -34,7 +71,7 @@ if (base === undefined) {
 const response = await fetch(`${base}/im-remote-control/dispatch`, {
   method: 'POST',
   headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-  body: JSON.stringify({ chatId, sessionId, text, ...(label ? { label } : {}), ...(messageId ? { messageId } : {}) }),
+  body: JSON.stringify({ chatId, sessionId, text, ...(label ? { label } : {}), ...(messageId ? { messageId } : {}), ...(images.length > 0 ? { images } : {}) }),
 })
 console.log(response.status, await response.text())
 process.exit(response.status === 202 ? 0 : 1)

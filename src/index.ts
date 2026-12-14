@@ -22,7 +22,7 @@
  *
  * @module dsh-plugin-im-remote-control
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -50,7 +50,7 @@ import type {
   SessionLike,
 } from './types.ts'
 import { parseInbound } from './inbound.ts'
-import { MAX_IMAGE_BYTES, MAX_IMAGES_PER_MESSAGE, sniffImageMediaType } from './images.ts'
+import { decodeDispatchImages, MAX_IMAGE_BYTES, MAX_IMAGES_PER_MESSAGE, sniffImageMediaType } from './images.ts'
 
 
 /** Cordis plugin name used by loader diagnostics. */
@@ -168,6 +168,12 @@ const CONFIG_PATH = process.env.IMRC_CONFIG_PATH ?? join(DSH_HOME, 'im-remote-co
 
 /** Bearer token for the local routes; written here and read by the scripts. */
 const TOKEN_PATH = process.env.IMRC_TOKEN_PATH ?? join(DSH_HOME, 'im-remote-control.token')
+
+/** Where inbound images are copied so the controller can forward them. */
+const INBOX_DIR = join(DSH_HOME, 'im-remote-control-inbox')
+
+/** Inbound images older than this are pruned when a new one lands. */
+const INBOX_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000
 
 /** Whether the log directory has been prepared for this process. */
 let logDirReady = false
@@ -864,6 +870,39 @@ function mount(ctx: HostContext, config: RawConfig): void {
   }
 
   /**
+   * Save one inbound image under the inbox so the controller can dispatch it.
+   * @param messageId - message that carried the image.
+   * @param index - image index within the message.
+   * @param image - decoded image part.
+   * @returns the absolute path, or undefined when writing failed.
+   */
+  function saveInboxImage(messageId: string, index: number, image: PromptImagePart): string | undefined {
+    try {
+      mkdirSync(INBOX_DIR, { recursive: true, mode: 0o700 })
+      const extension = image.mediaType === 'image/png' ? 'png'
+        : image.mediaType === 'image/gif' ? 'gif'
+          : image.mediaType === 'image/webp' ? 'webp' : 'jpg'
+      const path = join(INBOX_DIR, `${messageId}-${String(index)}.${extension}`)
+      writeFileSync(path, Buffer.from(image.data, 'base64'), { mode: 0o600 })
+      chmodSync(path, 0o600)
+      // Keep the inbox bounded without a separate cleanup job.
+      const cutoff = Date.now() - INBOX_MAX_AGE_MS
+      for (const name of readdirSync(INBOX_DIR)) {
+        try {
+          const candidate = join(INBOX_DIR, name)
+          if (statSync(candidate).mtimeMs < cutoff) rmSync(candidate, { force: true })
+        } catch {
+          // A file removed concurrently is already clean.
+        }
+      }
+      return path
+    } catch (error) {
+      logLine('warn', `inbox save failed: ${String(error)}`)
+      return undefined
+    }
+  }
+
+  /**
    * Download one image carried by a message and turn it into a prompt part.
    * @param messageId - message that carries the image; the resource API needs it.
    * @param imageKey - Feishu image key.
@@ -934,7 +973,15 @@ function mount(ctx: HostContext, config: RawConfig): void {
       }
       images.push(part)
     }
-    if (images.length > 0) logLine('info', `attached ${String(images.length)} image(s) from ${messageId}`)
+    if (images.length > 0) {
+      logLine('info', `attached ${String(images.length)} image(s) from ${messageId}`)
+      const paths = images
+        .map((image, index) => saveInboxImage(messageId, index, image))
+        .filter((path): path is string => path !== undefined)
+      if (paths.length > 0) {
+        notes.push(`（图片已保存：${paths.join('、')}；转发给执行会话可用 scripts/dispatch.mjs --image <path>）`)
+      }
+    }
     if (trimmed === '' && images.length === 0) {
       await replyTo(messageId, chatId, notes.length > 0 ? notes.join('\n') : '目前只支持文本和图片消息')
       return
@@ -1204,12 +1251,13 @@ function mount(ctx: HostContext, config: RawConfig): void {
         res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Bearer token required (see ~/.dsh/im-remote-control.token)' }))
         return
       }
-      const raw = await readBody(req, 64 * 1024)
+      // Text bodies stay tiny; images arrive base64-encoded and need room.
+      const raw = await readBody(req, 24 * 1024 * 1024)
       if (raw === undefined) {
         res.writeHead(413).end()
         return
       }
-      let body: { chatId?: unknown, sessionId?: unknown, text?: unknown, label?: unknown, messageId?: unknown } = {}
+      let body: { chatId?: unknown, sessionId?: unknown, text?: unknown, label?: unknown, messageId?: unknown, images?: unknown } = {}
       try {
         const parsed: unknown = JSON.parse(raw)
         body = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -1232,6 +1280,11 @@ function mount(ctx: HostContext, config: RawConfig): void {
         res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'chatId is not in allowedChats' }))
         return
       }
+      const decoded = decodeDispatchImages(body.images)
+      if ('error' in decoded) {
+        res.writeHead(decoded.status, { 'content-type': 'application/json' }).end(JSON.stringify({ error: decoded.error }))
+        return
+      }
       const requestId = `feishu-dispatch-${randomBytes(8).toString('hex')}`
       requests.set(requestId, { chatId, ...(typeof body.messageId === 'string' && body.messageId !== '' ? { messageId: body.messageId } : {}), dispatched: true, ...(typeof body.label === 'string' && body.label !== '' ? { label: body.label } : {}) })
       dispatchAt.set(chatId, Date.now())
@@ -1240,16 +1293,18 @@ function mount(ctx: HostContext, config: RawConfig): void {
           requestId,
           sessionId: target,
           mode: 'queue',
-          content: [{ type: 'text', text }],
+          content: [{ type: 'text', text }, ...decoded.images],
           clientTimeZone: 'Asia/Shanghai',
         }, new AbortController().signal)
       } catch (error) {
         requests.delete(requestId)
         dispatchAt.delete(chatId)
-        res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: false, error: String(error) }))
+        const reason = (error as { details?: { reason?: string } } | null)?.details?.reason
+        const status = reason === 'MODEL_DOES_NOT_SUPPORT_IMAGES' ? 400 : 409
+        res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: false, error: String(error) }))
         return
       }
-      logLine('info', `dispatched ${requestId} → ${target} (chat ${chatId})`)
+      logLine('info', `dispatched ${requestId} → ${target} (chat ${chatId}${decoded.images.length > 0 ? `, ${String(decoded.images.length)} image(s)` : ''})`)
       res.writeHead(202, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: true, requestId }))
     },
   }), 'im-remote-control: dispatch route')

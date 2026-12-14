@@ -15,7 +15,7 @@
 | 消息进会话 | 走 `sessionController.prompt`，模型看到的与桌面输入框一致，不绕过 session log |
 | 回合回帖 | 回合结束把**最后一步**的 assistant 文本发回聊天；`dispatch` 来的任务带 `【会话名】` 首行 |
 | 表情回执 | 收到消息贴 `Get`；会话正忙时贴 `OneSecond` |
-| 分发接口 | 中控会话把任务投给任意会话，回复绑定由插件负责（Bearer token + chat allowlist） |
+| 分发接口 | 中控会话把任务投给任意会话，可带图片（image part），回复绑定由插件负责（Bearer token + chat allowlist） |
 | 审批转发 | `ask` 档会话的审批以**卡片**发到飞书，点按钮或回 `/approve` / `/deny` 决定，与桌面弹窗竞速 |
 | 卡片提问 | `ask_user_question`（选方案、计划确认）以**卡片**发到飞书，选项即按钮；多选/自定义用 `/answer` |
 | 图片输入 | 飞书图片/富文本图片下载后作为 `image` part 投给模型（PNG/JPEG/GIF/WebP，单张 ≤10 MB，单条最多 4 张） |
@@ -188,6 +188,21 @@ agent 调用 `ask_user_question`（选方案、确认计划、补充缺失信息
 | `POST /im-remote-control/check` | 设置页的只读配置探测（3 次飞书调用） | 自定义头 `x-imrc-check: 1` |
 | `GET /im-remote-control/status` | 设置页读取「哪些字段已配置」 | 无（布尔值 + App Secret 的掩码 `****abcd`，不含明文） |
 
+`dispatch` 的 body 也可以带图片（最多 4 张、单张 ≤10 MB、总量 ≤16 MB）：
+
+```json
+{ "chatId": "oc_…", "sessionId": "session-…", "text": "…",
+  "images": [{ "mediaType": "image/png", "data": "<base64>", "name": "a.png" }] }
+```
+
+字节是准绳：插件按 PNG/JPEG/GIF/WebP 嗅探，声明的 `mediaType` 必须一致。目标会话的模型必须支持图片输入，否则返回 400（`MODEL_DOES_NOT_SUPPORT_IMAGES`）。脚本用 `--image <路径>` 重复传图：
+
+```sh
+node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] --image /path/a.png
+```
+
+入站图片会另存到 `$DSH_HOME/im-remote-control-inbox/`，中控的 prompt 里会带路径，转发时直接 `--image` 那个路径。
+
 token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（0600，卸载即删）。[scripts/dispatch.mjs](scripts/dispatch.mjs) 会自动读它；手工调用必须自己带上。
 
 `/check` 只发三个只读请求（换 token、机器人信息、会话列表），不改状态，所以没有加 token；它有 10 秒超时。`/status` 只回答「哪些字段已配置」和一个末四位掩码，任何请求都拿不到密钥明文。
@@ -234,6 +249,7 @@ DSH 的 GUI 有独立的浏览器认证（回环绑定、每进程随机启动 t
 | 日志 | `$DSH_HOME/im-remote-control.log`（默认 `~/.dsh/im-remote-control.log`），0600 |
 | dispatch token | `$DSH_HOME/im-remote-control.token`，0600；挂载时写入、卸载时删除，丢失时由下一条入站消息或 60s 看门狗重写 |
 | 共享配置 | `$DSH_HOME/im-remote-control.json` |
+| 入站图片暂存 | `$DSH_HOME/im-remote-control-inbox/`（0700，7 天后自动清理） |
 | 持久化会话 | DSH 自己的 `$DSH_HOME/sessions/` |
 
 `DSH_HOME` 环境变量优先，未设置时用 `~/.dsh`，和 DSH 的 home 解析一致。

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 
 const { parseInbound } = await import('../lib/inbound.js')
-const { sniffImageMediaType, MAX_IMAGE_BYTES, MAX_IMAGES_PER_MESSAGE } = await import('../lib/images.js')
+const { decodeDispatchImages, sniffImageMediaType, MAX_IMAGE_BYTES, MAX_IMAGES_PER_MESSAGE } = await import('../lib/images.js')
 
 // --- plain text -------------------------------------------------------------
 assert.deepEqual(parseInbound('text', JSON.stringify({ text: '你好' })), { text: '你好', imageKeys: [] })
@@ -63,5 +63,20 @@ assert.equal(sniffImageMediaType(Uint8Array.from([0x89, 0x50])), undefined)
 
 assert.equal(MAX_IMAGE_BYTES, 10 * 1024 * 1024)
 assert.equal(MAX_IMAGES_PER_MESSAGE, 4)
+
+// --- dispatch image bodies --------------------------------------------------
+{
+  const base64 = Buffer.from(png).toString('base64')
+  assert.deepEqual(decodeDispatchImages(undefined), { images: [] })
+  const decoded = decodeDispatchImages([{ data: base64 }])
+  assert.equal(decoded.images.length, 1)
+  assert.equal(decoded.images[0].mediaType, 'image/png')
+  assert.equal(decoded.images[0].type, 'image')
+  assert.ok('error' in decodeDispatchImages([{ data: base64, mediaType: 'image/jpeg' }]), 'declared type must match bytes')
+  assert.ok('error' in decodeDispatchImages([{ data: '' }]))
+  assert.ok('error' in decodeDispatchImages([{ data: Buffer.from('not an image').toString('base64') }]))
+  assert.ok('error' in decodeDispatchImages('nope'))
+  assert.ok('error' in decodeDispatchImages(Array.from({ length: 5 }, () => ({ data: base64 }))), 'more than four images')
+}
 
 console.log('smoke-images ok')

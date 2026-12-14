@@ -217,6 +217,18 @@ admitted om_x100b61d980502cb4b0fab745200489d → session-9ce7213e-8bb6-4271-bfbe
 - 两个触发点：`admit()`（任意允许的入站消息）和 60s 看门狗（空闲也能自愈）。
 - `npm run verify` 全绿；当前运行实例是重启后的新 mount，token 已恢复；自愈代码在下一次重启/重挂载后生效。
 
+## 2026-12-14 dispatch 支持图片
+
+执行会话之前只能收到中控 OCR/转写后的文字；现在 dispatch 可以直接带原图。
+
+- `src/images.ts`：`decodeDispatchImages()` 校验 `images`（最多 4 张、单张 ≤10 MB、总量 ≤16 MB、base64、字节嗅探、声明类型一致）。
+- `src/index.ts`：dispatch 路由 body 增加 `images`；content 变成 `[text, ...images]`；模型不支持图片返回 400。
+- 入站图片另存 `$DSH_HOME/im-remote-control-inbox/`（0700/0600，7 天清理），中控 prompt 里带路径。
+- `scripts/dispatch.mjs`：新增 `--image <path>`（可重复），读文件、嗅探、base64 后随 body 发送。
+- 测试：`smoke-images` 覆盖 decodeDispatchImages；`npm run verify` 全绿。
+
+**待真机验证**：中控收到图片后，用 `dispatch.mjs --image <inbox path>` 转发给执行会话，执行会话应直接看到图（目标模型需支持视觉，如 `deepseek-flash`）。
+
 ## 发布（2026-11-07）
 
 - **0.2.0** 已通过 `v0.2.0` tag → GitHub Actions → npm Trusted Publishing 发布（SLSA provenance，14 个文件 / 241 KB，`latest = 0.2.0`）。
