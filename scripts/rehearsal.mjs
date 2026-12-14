@@ -100,8 +100,24 @@ assert.equal((await call({ body: JSON.stringify({ chatId: 'oc_allowed', sessionI
 assert.equal(prompts.length, 1)
 assert.equal(prompts[0].sessionId, 'session-target')
 assert.equal(prompts[0].content[0].text, 'do it')
-// Oversized body → 413.
-assert.equal((await call({ body: 'x'.repeat(70 * 1024), authorization: `Bearer ${token}` })).status, 413)
+// Images ride through as image parts.
+const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')
+assert.equal((await call({
+  body: JSON.stringify({ chatId: 'oc_allowed', sessionId: 'session-target', text: 'look', images: [{ data: pngSignature }] }),
+  authorization: `Bearer ${token}`,
+})).status, 202)
+const withImage = prompts.at(-1)
+assert.equal(withImage.content.length, 2)
+assert.equal(withImage.content[1].type, 'image')
+assert.equal(withImage.content[1].mediaType, 'image/png')
+// A body that is not an image → 400, not a prompt.
+assert.equal((await call({
+  body: JSON.stringify({ chatId: 'oc_allowed', sessionId: 'session-target', text: 'look', images: [{ data: Buffer.from('nope').toString('base64') }] }),
+  authorization: `Bearer ${token}`,
+})).status, 400)
+assert.equal(prompts.length, 2)
+// Oversized body (over the 24 MB dispatch cap) → 413.
+assert.equal((await call({ body: 'x'.repeat(25 * 1024 * 1024), authorization: `Bearer ${token}` })).status, 413)
 
 const log = readFileSync(process.env.IMRC_LOG_PATH, 'utf8')
 assert.match(log, /direct mode: listening for Feishu events/u, 'mount reached the connection step')
