@@ -4,6 +4,8 @@
 
 设计细节（状态机、竞速、卡片协议、容量与边界）见 [docs/DESIGN.md](docs/DESIGN.md)。
 
+当前版本 **0.3.0**（2026-12-15）；版本说明与历史见 [CHANGELOG.md](CHANGELOG.md)。
+
 > 当前版本只交付 **direct 模式**：插件自己持有飞书长连接，不需要公网 IP。微信接入和 gateway 冷启动模式**尚未交付**，代码保留但未启用（见「路线图」）。
 
 ## 功能
@@ -203,7 +205,7 @@ node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] -
 
 入站图片会另存到 `$DSH_HOME/im-remote-control-inbox/`，中控的 prompt 里会带路径，转发时直接 `--image` 那个路径。
 
-token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（0600，卸载即删）。[scripts/dispatch.mjs](scripts/dispatch.mjs) 会自动读它；手工调用必须自己带上。
+token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（0600，卸载即删）。[scripts/dispatch.mjs](scripts/dispatch.mjs) 会自动读它；手工调用必须自己带上。npm 安装后脚本位于 `node_modules/dsh-plugin-im-remote-control/scripts/dispatch.mjs`，仓库内是 `scripts/dispatch.mjs`。
 
 **当前 DSH 的 Web 网关要求 browser-session cookie**（绑定 `Host: <authority>`、HMAC 签名），插件注册的这三条路由也在网关之后，所以本地脚本除了 Bearer / 自定义头，还必须带上网关 cookie。`dispatch.mjs` 每次运行先 `discoverHost()` 找当前端口，再用 `$DSH_HOME/.credentials.yaml` 里 `client-connection/browser-session` 的 secret 现签一个 1 天的 cookie——端口变了会跟着新 authority 重新签，不依赖任何 cookie 文件；secret 缺失或格式不对时脚本直接报错退出。
 
@@ -217,6 +219,8 @@ token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（06
 - **审批档决定有没有刹车**：从飞书驱动的会话建议用 `workspace-write` + `ask`；`danger-full-access` + `never` 等于让远程消息直接执行任何操作。
 
 已实现的防护：allowlist fail-closed、dispatch Bearer token + chat allowlist、App Secret 只写且最多回末四位掩码、审批 120 秒超时拒绝（fail-closed）、跨 chat 不能批准别人的审批、日志不记录消息正文。
+
+**web cookie 是浏览器会话凭证**：`scripts/dispatch.mjs`（以及随包附带的 `lib/web-auth.js`）会在本机读取 `$DSH_HOME/.credentials.yaml` 的 `client-connection/browser-session` secret，按当前 authority 现签 cookie；它不在仓库里，也不落盘、不打印。能读这个文件的同用户进程本来就拥有浏览器会话能力；这是同用户信任边界内的事，不要把 secret、token 或 cookie 交给不可信脚本。DSH 如果更改 cookie 格式或凭据存储位置，这个辅助需要同步更新。
 
 DSH 的 GUI 认证（回环绑定、每进程随机启动 token、签名 browser-session cookie，未认证 401、跨站 403）现在也覆盖插件注册的 `/im-remote-control/*` 路由；插件在这层之上再要求 dispatch 的 Bearer token 和 `/check` 的自定义头。因此本地脚本调用这三条路由都必须带网关 cookie（`dispatch.mjs` 会自动签发）。它们默认只出现在回环地址上；如果把 Host 绑到非回环地址，这三条路由也会跟着暴露（`/status` 最坏泄露四个布尔值和末四位掩码）。
 

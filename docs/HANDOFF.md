@@ -81,8 +81,8 @@ ctx.on('approval/request', async (req, next) => ApprovalOutcome)
 
 **真机验证（2026-11-07 16:04–16:06，机器人发布 + 回调配置完成后）**：
 
-- **提问卡片**：`question c4abc5 asked` → 卡片 `om_x100…` → 16:04:25 点击 → `question c4abc5 answered from card (ou_6bfe…)` → 无 patch 错误 → 16:04:26 回合继续并回帖（45 字符）。卡片更新为「已回答」。
-- **审批卡片**：`approval 768369 asked (bash)` → 卡片 `om_x100…` → 16:06:06 点「拒绝」→ `approval 768369 → rejected from card` → 工具被拦、目标文件未写 → 16:06:09 回帖（301 字符）；无 patch 错误。
+- **提问卡片**：`question c4abc5 asked` → 卡片 `om_…` → 16:04:25 点击 → `question c4abc5 answered from card (ou_…)` → 无 patch 错误 → 16:04:26 回合继续并回帖（45 字符）。卡片更新为「已回答」。
+- **审批卡片**：`approval 768369 asked (bash)` → 卡片 `om_…` → 16:06:06 点「拒绝」→ `approval 768369 → rejected from card` → 工具被拦、目标文件未写 → 16:06:09 回帖（301 字符）；无 patch 错误。
 - `200340` 未出现（「卡片回传交互」长连接配置已生效）。
 - 待补：点「批准」路径（与拒绝共用同一回调，风险低）；桌面弹窗撤回的肉眼确认。
 
@@ -100,8 +100,8 @@ ctx.on('approval/request', async (req, next) => ApprovalOutcome)
 **真机验证（2026-11-07 16:42）**：用户发了一张图（富文本 `post`，正文一个 `img`），日志：
 
 ```
-16:42:46 attached 1 image(s) from om_x100b61da069070a0b01aab0a81f75cf
-16:42:47 admitted om_x100b61da069070a0b01aab0a81f75cf → session-76b2f6a2-… (direct)
+16:42:46 attached 1 image(s) from om_…
+16:42:47 admitted om_… → session-… (direct)
 ```
 
 16:42:54 机器人回复准确描述了图片内容（蓝色缎面一字肩裙、红黑折扇、bilibili 水印），说明 image part 已到模型。纯 `image` 消息走的是同一个解析器。
@@ -123,8 +123,8 @@ ctx.on('approval/request', async (req, next) => ApprovalOutcome)
 **真机复测（2026-11-07 16:10:18）**：dispatch 一条结果到 chat，用户引用该结果回复「3」，日志：
 
 ```
-quoted reply om_x100b61d980502cb4b0fab745200489d → session-9ce7213e-8bb6-4271-bfbe-c9a8e29f4d45
-admitted om_x100b61d980502cb4b0fab745200489d → session-9ce7213e-8bb6-4271-bfbe-c9a8e29f4d45 (direct)
+quoted reply om_… → session-…
+admitted om_… → session-… (direct)
 ```
 
 中控会话没有收到这条回复，路由生效。注意：只有**重载之后**发出的结果消息才在路由表里（24h / 200 条），更早的结果引用仍会进中控。
@@ -231,7 +231,7 @@ admitted om_x100b61d980502cb4b0fab745200489d → session-9ce7213e-8bb6-4271-bfbe
 - `scripts/dispatch.mjs`：用插件自己的 `discoverHost()`，每次按当前 authority 现签 cookie，与 Bearer 一起发；secret 缺失/格式错立即报错退出；401 给出明确原因；删除 bridge 依赖和 `DSH_WEB_COOKIE_PATH`。
 - `scripts/smoke-web-auth.mjs`：secret 解析、缺失/格式错误、cookie 名称/HMAC/payload/authority 绑定。
 
-**验证（2026-12-15）**：签出的 cookie 让 `/status` 返回 200；carry cookie + Bearer 时空 body 的 dispatch 返回 400（说明过了网关鉴权、到了插件校验）；两次真实 dispatch 均 202（`feishu-dispatch-8b12c36cb3589973`、`feishu-dispatch-e4761859f530391d`），日志有 `dispatched` + `bound`。
+**验证（2026-12-15）**：签出的 cookie 让 `/status` 返回 200；carry cookie + Bearer 时空 body 的 dispatch 返回 400（说明过了网关鉴权、到了插件校验）；两次真实 dispatch 均 202（`feishu-dispatch-…`、`feishu-dispatch-…`），日志有 `dispatched` + `bound`。
 
 **文档**：README/DESIGN 里“插件路由绕过 GUI cookie”的旧说法已改。
 

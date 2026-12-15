@@ -1,0 +1,54 @@
+# 变更记录
+
+版本号遵循 SemVer。每一项只记录对使用者有影响的变化。
+
+## [0.3.0] - 2026-12-15
+
+### 新增
+
+- `dispatch` 支持图片：`POST /im-remote-control/dispatch` 的 body 增加可选 `images`（base64，最多 4 张、单张 ≤10 MB、总量 ≤16 MB，PNG/JPEG/GIF/WebP，按字节校验）；`scripts/dispatch.mjs` 支持重复的 `--image <路径>`。
+- 入站图片另存到 `$DSH_HOME/im-remote-control-inbox/`（0700/0600，7 天清理），中控的 prompt 会带上路径，便于把原图转发给执行会话。
+- DSH Web 网关的 browser-session cookie 支持：`src/web-auth.ts` 从 `$DSH_HOME/.credentials.yaml` 的 `client-connection/browser-session` secret 现签 cookie（authority 绑定，每次调用签 1 天有效期，不落盘）；`dispatch.mjs` 自动同时发送 cookie 与 Bearer。
+- `scripts/smoke-web-auth.mjs`；rehearsal 覆盖带图 dispatch 的 202/400/413。
+
+### 变更
+
+- npm 包现在附带 `scripts/dispatch.mjs`、`docs/DESIGN.md`、`src/`、`CHANGELOG.md`。
+- README/DESIGN：说明当前 DSH Web 网关对插件路由也要求 browser-session cookie；删除“插件路由绕过 GUI cookie”的旧说法。
+- `dispatch.mjs` 每次按发现到的 host 端口现签 cookie，端口变化无需手工处理。
+
+### 修复
+
+- DSH 升级后 dispatch 返回 401（网关要求 cookie，而脚本只带 Bearer）：现在两者都带；缺 secret 时脚本明确报错退出。
+
+## [0.2.1] - 2026-11-19
+
+### 修复
+
+- dispatch token 丢失自愈：任意一条允许的入站消息或 60 秒看门狗会把缺失/为空的 `~/.dsh/im-remote-control.token` 写回当前实例的 token；不抢占其他挂载的 token。
+
+## [0.2.0] - 2026-11-07
+
+### 新增
+
+- 交互卡片：审批（批准一次/拒绝）与 `ask_user_question`（选项按钮，多选/自定义走 `/answer`）；卡片结算后原地更新。
+- 引用回复路由：引用机器人的结果消息回复会回到产生该结果的会话，结果直接发主聊天。
+- 图片输入：飞书图片与富文本图片作为 image part 投给模型（PNG/JPEG/GIF/WebP，≤10 MB，单条 ≤4 张）；需要模型支持图片输入。
+
+### 修复
+
+- 审批/提问竞速、超时、取消与卡片更新；消息类型字段与 `post` 消息格式兼容。
+
+## [0.1.1] - 2026-11-06
+
+### 变更
+
+- 增加 npm Trusted Publishing 的 tag 触发发布流程（GitHub Actions、provenance）。
+
+## [0.1.0] - 2026-11-06
+
+### 初始发布
+
+- 飞书直连长连接；消息进入 DSH 会话，回合结果回帖；`/whoami`。
+- dispatch 路由（Bearer token + chat allowlist）。
+- 审批转发（文本 `/approve` / `/deny`）；设置页；App Secret 只写不回显。
