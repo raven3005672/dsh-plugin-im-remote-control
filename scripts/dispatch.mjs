@@ -10,6 +10,7 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { discoverHost } from '../lib/platform.mjs'
 import { MAX_IMAGE_BYTES, sniffImageMediaType } from '../lib/images.js'
+import { mintWebCookie, readBrowserSessionSecret } from '../lib/web-auth.js'
 
 const TOKEN_PATH = process.env.IMRC_TOKEN_PATH
   ?? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'im-remote-control.token')
@@ -68,10 +69,28 @@ if (base === undefined) {
   console.error('DSH host is not running')
   process.exit(1)
 }
+// The Host authenticates every HTTP route with its browser-session cookie; the
+// plugin route then checks the Bearer token. Mint the cookie for the authority
+// discovered now, so a new port after a restart needs no stale cookie file.
+let cookie
+try {
+  cookie = mintWebCookie(new URL(base).host, readBrowserSessionSecret())
+} catch (error) {
+  console.error(`cannot mint the DSH web cookie: ${String(error)}`)
+  process.exit(1)
+}
 const response = await fetch(`${base}/im-remote-control/dispatch`, {
   method: 'POST',
-  headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+  headers: {
+    'content-type': 'application/json',
+    authorization: `Bearer ${token}`,
+    cookie,
+  },
   body: JSON.stringify({ chatId, sessionId, text, ...(label ? { label } : {}), ...(messageId ? { messageId } : {}), ...(images.length > 0 ? { images } : {}) }),
 })
-console.log(response.status, await response.text())
+const responseText = await response.text()
+if (response.status === 401) {
+  console.error('still 401: the browser cookie or bearer token was rejected; is this the current DSH host and token?')
+}
+console.log(response.status, responseText)
 process.exit(response.status === 202 ? 0 : 1)

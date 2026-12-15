@@ -217,6 +217,24 @@ admitted om_x100b61d980502cb4b0fab745200489d → session-9ce7213e-8bb6-4271-bfbe
 - 两个触发点：`admit()`（任意允许的入站消息）和 60s 看门狗（空闲也能自愈）。
 - `npm run verify` 全绿；当前运行实例是重启后的新 mount，token 已恢复；自愈代码在下一次重启/重挂载后生效。
 
+## 2026-12-15 dispatch 需要 Web 网关 cookie（审查临时修复）
+
+**现象**：当前 DSH 版本对所有 HTTP 路由（含插件 `/im-remote-control/*`）要求 browser-session cookie；`dispatch.mjs` 只带 Bearer 时网关直接 401（body 是 `unauthorized`），插件的 Bearer 校验根本到不了。
+
+**临时修改的问题**（已撤销）：
+1. 依赖被禁用的旧 bridge `~/dsh-feishu-bridge`（`discover.mjs` + `.cookie`）；那个目录删了派发就断。
+2. bridge 的 discover 与插件的 `discoverHost()` 是两套 authority 来源，cookie 还落盘在 bridge 目录。
+3. cookie 缺失时只 warn 继续发请求，最后得到模糊的 401。
+
+**修正**：
+- 新增 `src/web-auth.ts`：`readBrowserSessionSecret()` 从 `$DSH_HOME/.credentials.yaml` 的 `client-connection/browser-session` 记录读 32 字节 secret；`mintWebCookie(authority, secret)` 按 DSH 的 v1 格式现签（HMAC-SHA256、authority 绑定、29 天）；`webCookieName()`。
+- `scripts/dispatch.mjs`：用插件自己的 `discoverHost()`，每次按当前 authority 现签 cookie，与 Bearer 一起发；secret 缺失/格式错立即报错退出；401 给出明确原因；删除 bridge 依赖和 `DSH_WEB_COOKIE_PATH`。
+- `scripts/smoke-web-auth.mjs`：secret 解析、缺失/格式错误、cookie 名称/HMAC/payload/authority 绑定。
+
+**验证（2026-12-15）**：签出的 cookie 让 `/status` 返回 200；carry cookie + Bearer 时空 body 的 dispatch 返回 400（说明过了网关鉴权、到了插件校验）；两次真实 dispatch 均 202（`feishu-dispatch-8b12c36cb3589973`、`feishu-dispatch-e4761859f530391d`），日志有 `dispatched` + `bound`。
+
+**文档**：README/DESIGN 里“插件路由绕过 GUI cookie”的旧说法已改。
+
 ## 2026-12-14 dispatch 支持图片
 
 执行会话之前只能收到中控 OCR/转写后的文字；现在 dispatch 可以直接带原图。

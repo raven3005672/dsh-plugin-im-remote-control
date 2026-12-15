@@ -37,7 +37,7 @@ dsh-plugin-im-remote-control（Host）
   ├─ ctx.on('approval/request')      → 卡片审批（按钮 / /approve /deny）
   ├─ ctx.on('user-questions/request')→ 卡片提问（选项按钮 / /answer）
   ├─ card.action.trigger             → 按钮点击结算，更新卡片
-  └─ ctx.webServer                   → /dispatch（Bearer）/ /check（探测）/ /status（状态）
+  └─ ctx.webServer                   → /dispatch（Bearer + 网关 cookie）/ /check / /status
 ```
 
 - `requests: requestId → chat` 记录本次投递属于哪个聊天；`user/message` 事件里带回 `rpcId`，据此绑定 `turns: sessionId → chat`。
@@ -184,9 +184,9 @@ agent 调用 `ask_user_question`（选方案、确认计划、补充缺失信息
 
 | 路由 | 用途 | 鉴权 |
 |---|---|---|
-| `POST /im-remote-control/dispatch` | 中控把任务投给任意会话 | `Authorization: Bearer <token>`，且 `chatId` 必须在 `allowedChats` 里 |
-| `POST /im-remote-control/check` | 设置页的只读配置探测（3 次飞书调用） | 自定义头 `x-imrc-check: 1` |
-| `GET /im-remote-control/status` | 设置页读取「哪些字段已配置」 | 无（布尔值 + App Secret 的掩码 `****abcd`，不含明文） |
+| `POST /im-remote-control/dispatch` | 中控把任务投给任意会话 | Web 网关 cookie + `Authorization: Bearer <token>`，且 `chatId` 必须在 `allowedChats` 里 |
+| `POST /im-remote-control/check` | 设置页的只读配置探测（3 次飞书调用） | Web 网关 cookie + 自定义头 `x-imrc-check: 1` |
+| `GET /im-remote-control/status` | 设置页读取「哪些字段已配置」 | Web 网关 cookie（只返回布尔值 + App Secret 掩码 `****abcd`） |
 
 `dispatch` 的 body 也可以带图片（最多 4 张、单张 ≤10 MB、总量 ≤16 MB）：
 
@@ -205,6 +205,8 @@ node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] -
 
 token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（0600，卸载即删）。[scripts/dispatch.mjs](scripts/dispatch.mjs) 会自动读它；手工调用必须自己带上。
 
+**当前 DSH 的 Web 网关要求 browser-session cookie**（绑定 `Host: <authority>`、HMAC 签名），插件注册的这三条路由也在网关之后，所以本地脚本除了 Bearer / 自定义头，还必须带上网关 cookie。`dispatch.mjs` 每次运行先 `discoverHost()` 找当前端口，再用 `$DSH_HOME/.credentials.yaml` 里 `client-connection/browser-session` 的 secret 现签 29 天 cookie——端口变了会跟着新 authority 重新签，不依赖任何 cookie 文件；secret 缺失或格式不对时脚本直接报错退出。
+
 `/check` 只发三个只读请求（换 token、机器人信息、会话列表），不改状态，所以没有加 token；它有 10 秒超时。`/status` 只回答「哪些字段已配置」和一个末四位掩码，任何请求都拿不到密钥明文。
 
 ## 安全模型
@@ -216,7 +218,7 @@ token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（06
 
 已实现的防护：allowlist fail-closed、dispatch Bearer token + chat allowlist、App Secret 只写且最多回末四位掩码、审批 120 秒超时拒绝（fail-closed）、跨 chat 不能批准别人的审批、日志不记录消息正文。
 
-DSH 的 GUI 有独立的浏览器认证（回环绑定、每进程随机启动 token、签名 cookie，未认证 401、跨站 403），但上面三条 `/im-remote-control/*` 路由是插件直接注册在 Host web server 上的，**不经过这层 cookie 认证**：`dispatch` 用独立 Bearer token，`/check` 和 `/status` 只读、只返回探测结果和掩码。它们默认只出现在回环地址上；如果把 Host 绑到非回环地址，这三条路由也会跟着暴露（`/status` 最坏泄露四个布尔值和末四位掩码）。
+DSH 的 GUI 认证（回环绑定、每进程随机启动 token、签名 browser-session cookie，未认证 401、跨站 403）现在也覆盖插件注册的 `/im-remote-control/*` 路由；插件在这层之上再要求 dispatch 的 Bearer token 和 `/check` 的自定义头。因此本地脚本调用这三条路由都必须带网关 cookie（`dispatch.mjs` 会自动签发）。它们默认只出现在回环地址上；如果把 Host 绑到非回环地址，这三条路由也会跟着暴露（`/status` 最坏泄露四个布尔值和末四位掩码）。
 
 ## 限制与已知问题
 
@@ -267,7 +269,8 @@ DSH 的 GUI 有独立的浏览器认证（回环绑定、每进程随机启动 t
 | 点卡片按钮报 200340 | 飞书后台「回调配置 → card.action.trigger」是否长连接且已发布版本 |
 | 没有收到审批 | 会话是不是 `ask` 档；这条回合有没有绑定 chat；日志 `approval <id> asked` |
 | `/approve` 回「没有待审批的请求」 | id 抄错，或已超过 120 秒 |
-| dispatch 返回 401 / token 文件不存在 | 插件会在下一条允许的消息或 60 秒内自动重写 token（日志 `token file restored`）；仍失败再重启 DSH |
+| dispatch 返回 401 / token 文件不存在 | token 会由下一条消息或 60 秒看门狗重写（日志 `token file restored`）；若脚本报 `cannot mint the DSH web cookie`，检查 `~/.dsh/.credentials.yaml` 里的 `client-connection/browser-session` secret |
+| dispatch 返回 401 且 body 是 `unauthorized` | 是 Web 网关在拦，不是插件：cookie 的 authority 与当前端口不一致，或 DSH 重启后端口变了——重新跑脚本即可（它会现签）；手工 curl 要带 cookie |
 | 日志 `no access control configured` | 先配 `allowedChats` 或 `allowedUsers` 再重启 |
 
 启停：把行 `disabled: true`（或 `enabled: false` 配置项）后重启；彻底移除用 `dsh plugin --profile <profile> remove dsh-plugin-im-remote-control`。
@@ -276,13 +279,13 @@ DSH 的 GUI 有独立的浏览器认证（回环绑定、每进程随机启动 t
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm run build       # lib/index.js + lib/client.js + lib/approval.js + lib/cards.js + lib/questions.js + lib/replies.js + lib/inbound.js + lib/images.js + lib/platform.mjs
-npm run smoke       # 配置解析 + 审批 + 卡片 + 提问聚合 + 引用路由 + 入站/图片识别 + 客户端渲染
+npm run build       # lib/index.js + lib/client.js + lib/approval.js + lib/cards.js + lib/questions.js + lib/replies.js + lib/inbound.js + lib/images.js + lib/web-auth.js + lib/platform.mjs
+npm run smoke       # 配置解析 + 审批 + 卡片 + 提问聚合 + 引用路由 + 入站/图片识别 + web 鉴权 + 客户端渲染
 npm run rehearsal   # 真实 mount 演练：假凭据 + 临时路径，验证 token/路由/鉴权/卸载（会连一次飞书）
 npm run verify      # typecheck + build + smoke
 ```
 
-产物：`lib/index.js`（Host）、`lib/client.js`（设置页）、`lib/approval.js`、`lib/cards.js`、`lib/questions.js`、`lib/replies.js`、`lib/inbound.js`、`lib/images.js`（状态机与纯函数，独立产物供测试）、`lib/platform.mjs`（脚本用的平台适配）；`icon.png` 是插件列表图标（256×256 PNG，宿主限制 ≤256 KiB）。`src/gateway/` 是暂停的网关源码，不构建、不随包发布。
+产物：`lib/index.js`（Host）、`lib/client.js`（设置页）、`lib/approval.js`、`lib/cards.js`、`lib/questions.js`、`lib/replies.js`、`lib/inbound.js`、`lib/images.js`、`lib/web-auth.js`（状态机与纯函数，独立产物供测试）、`lib/platform.mjs`（脚本用的平台适配）；`icon.png` 是插件列表图标（256×256 PNG，宿主限制 ≤256 KiB）。`src/gateway/` 是暂停的网关源码，不构建、不随包发布。
 
 目录：
 
@@ -294,6 +297,7 @@ src/cards.ts          审批/提问卡片构造 + 按钮值解析
 src/replies.ts        引用回复路由表 + 中控回执抑制规则
 src/inbound.ts        入站内容解析（text / image / post）
 src/images.ts         图片格式嗅探 + 大小/数量上限
+src/web-auth.ts       DSH Web 网关 cookie 签发（脚本调用本地路由用）
 src/types.ts          手写的窄契约（只描述本插件用到的宿主接口）
 src/client/           设置页（settings.section）
 src/gateway/          暂停的网关源码（不构建）

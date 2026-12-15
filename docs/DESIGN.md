@@ -42,7 +42,7 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
   │    ├─ assistant/message  → 收集最后一步文本
   │    └─ turn/end           → 回帖 / 记引用路由 / 抑制中控回执
   └─ ctx.webServer
-       ├─ POST /im-remote-control/dispatch   Bearer + chat allowlist
+       ├─ POST /im-remote-control/dispatch   Web cookie + Bearer + chat allowlist
        ├─ POST /im-remote-control/check      x-imrc-check: 1，只读探测
        └─ GET  /im-remote-control/status     布尔状态 + secret 末四位
 ```
@@ -74,6 +74,7 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 | [`src/replies.ts`](../src/replies.ts) | 引用回复路由表 + 中控回执抑制规则 |
 | [`src/inbound.ts`](../src/inbound.ts) | 入站内容解析：`text` / `image` / `post` |
 | [`src/images.ts`](../src/images.ts) | 图片签名嗅探 + 单张/单条上限 |
+| [`src/web-auth.ts`](../src/web-auth.ts) | 脚本用的 Web 网关 cookie 签发（读 credentials 的 browser-session secret） |
 | [`src/types.ts`](../src/types.ts) | 手写的窄 Host 契约 |
 | [`src/client/`](../src/client/) | 设置页（settings.section id `im-remote-control`） |
 | [`src/gateway/`](../src/gateway/) | PARKED：外部网关/冷启动，不构建 |
@@ -273,7 +274,7 @@ forward(chatId, label, request, next)
 { "chatId": "oc_…", "sessionId": "session-…", "text": "…", "label": "…", "messageId": "om_…" }
 ```
 
-- **鉴权**：`Authorization: Bearer <token>`；token 每次挂载随机生成，写 0600 文件，卸载只删自己写入的内容。
+- **鉴权**：Web 网关的 browser-session cookie（authority 绑定，29 天内）+ `Authorization: Bearer <token>`；token 每次挂载随机生成，写 0600 文件，卸载只删自己写入的内容。`scripts/dispatch.mjs` 每次按发现到的 authority 现签 cookie，不落盘。
 - **chat 边界**：`chatId` 必须命中 `allowedChats`（无条件，不因空而放行）。
 - **校验**：body 必须是对象；`text` 非空；超过 64 KiB 返回 413；未知 session 由宿主拒绝。
 - **图片**：body 可选 `images: [{ mediaType?, data, name? }]`（base64）；最多 4 张、单张 ≤10 MB、总量 ≤16 MB。插件按字节嗅探格式，声明的 `mediaType` 必须一致；目标模型不支持图片时返回 400。
@@ -297,7 +298,7 @@ forward(chatId, label, request, next)
 - **同一系统用户下的进程互相信任**：token / 配置 / 会话日志都是 0600；token 挡的是其他用户和随手脚本。
 - **allowlist fail-closed**：类型写错直接报错；空 allowlist 不连飞书。
 - **chat 归属**：审批/提问 id 只能被对应 chat 结算；卡片点击同时校验 operator 和 chat。
-- **路由鉴权**：dispatch 用独立 Bearer；`/check` 只读 + 自定义头；`/status` 只返回布尔和末四位。三条路由绕过 GUI cookie 认证，默认只监听回环。
+- **路由鉴权**：Web 网关的 browser-session cookie 覆盖所有 HTTP 路由（包括插件路由）；插件再要求 dispatch 的 Bearer、`/check` 的自定义头。`/status` 只返回布尔和末四位。默认只监听回环。
 - **密钥**：`role('secret')` 只写不回显；Host 之外只出现「已配置（****末四位）」。
 - **日志**：不记录消息正文，只记录长度、id 前缀、结果。
 
@@ -340,6 +341,7 @@ npm run smoke-approval # 审批竞速 / 超时 / abort / 陌生 chat / 卡片结
 npm run smoke-cards    # 卡片形状 / 按钮值 / 提问聚合 / 超时 / 路由动作
 npm run smoke-replies  # 引用路由表 + 回执抑制规则
 npm run smoke-images   # 入站解析（text/image/post）+ 图片格式嗅探
+npm run smoke-web-auth # browser-session secret 解析 + cookie 签发格式
 npm run smoke-client   # 设置页渲染
 npm run verify         # 以上全部
 npm run rehearsal      # 真实 mount：token 0600、401/403/413/202、卸载清理

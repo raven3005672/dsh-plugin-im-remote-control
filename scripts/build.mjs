@@ -53,6 +53,7 @@ const SIDE_ENTRIES = [
   { source: 'src/replies.ts', outfile: 'lib/replies.js' },
   { source: 'src/inbound.ts', outfile: 'lib/inbound.js' },
   { source: 'src/images.ts', outfile: 'lib/images.js' },
+  { source: 'src/web-auth.ts', outfile: 'lib/web-auth.js' },
 ]
 
 for (const entry of SIDE_ENTRIES) {
