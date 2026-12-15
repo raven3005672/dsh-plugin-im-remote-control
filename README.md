@@ -205,7 +205,7 @@ node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] -
 
 token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（0600，卸载即删）。[scripts/dispatch.mjs](scripts/dispatch.mjs) 会自动读它；手工调用必须自己带上。
 
-**当前 DSH 的 Web 网关要求 browser-session cookie**（绑定 `Host: <authority>`、HMAC 签名），插件注册的这三条路由也在网关之后，所以本地脚本除了 Bearer / 自定义头，还必须带上网关 cookie。`dispatch.mjs` 每次运行先 `discoverHost()` 找当前端口，再用 `$DSH_HOME/.credentials.yaml` 里 `client-connection/browser-session` 的 secret 现签 29 天 cookie——端口变了会跟着新 authority 重新签，不依赖任何 cookie 文件；secret 缺失或格式不对时脚本直接报错退出。
+**当前 DSH 的 Web 网关要求 browser-session cookie**（绑定 `Host: <authority>`、HMAC 签名），插件注册的这三条路由也在网关之后，所以本地脚本除了 Bearer / 自定义头，还必须带上网关 cookie。`dispatch.mjs` 每次运行先 `discoverHost()` 找当前端口，再用 `$DSH_HOME/.credentials.yaml` 里 `client-connection/browser-session` 的 secret 现签一个 1 天的 cookie——端口变了会跟着新 authority 重新签，不依赖任何 cookie 文件；secret 缺失或格式不对时脚本直接报错退出。
 
 `/check` 只发三个只读请求（换 token、机器人信息、会话列表），不改状态，所以没有加 token；它有 10 秒超时。`/status` 只回答「哪些字段已配置」和一个末四位掩码，任何请求都拿不到密钥明文。
 

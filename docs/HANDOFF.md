@@ -227,7 +227,7 @@ admitted om_x100b61d980502cb4b0fab745200489d → session-9ce7213e-8bb6-4271-bfbe
 3. cookie 缺失时只 warn 继续发请求，最后得到模糊的 401。
 
 **修正**：
-- 新增 `src/web-auth.ts`：`readBrowserSessionSecret()` 从 `$DSH_HOME/.credentials.yaml` 的 `client-connection/browser-session` 记录读 32 字节 secret；`mintWebCookie(authority, secret)` 按 DSH 的 v1 格式现签（HMAC-SHA256、authority 绑定、29 天）；`webCookieName()`。
+- 新增 `src/web-auth.ts`：`readBrowserSessionSecret()` 从 `$DSH_HOME/.credentials.yaml` 的 `client-connection/browser-session` 记录读 32 字节 secret；`mintWebCookie(authority, secret)` 按 DSH 的 v1 格式现签（HMAC-SHA256、authority 绑定、1 天；每次调用现签，只覆盖本次请求）；`webCookieName()`。
 - `scripts/dispatch.mjs`：用插件自己的 `discoverHost()`，每次按当前 authority 现签 cookie，与 Bearer 一起发；secret 缺失/格式错立即报错退出；401 给出明确原因；删除 bridge 依赖和 `DSH_WEB_COOKIE_PATH`。
 - `scripts/smoke-web-auth.mjs`：secret 解析、缺失/格式错误、cookie 名称/HMAC/payload/authority 绑定。
 

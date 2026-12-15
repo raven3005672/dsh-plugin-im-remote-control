@@ -20,8 +20,10 @@ const AUTH_RECORD = 'client-connection/browser-session'
 const SECRET_BYTES = 32
 const DAY_MILLISECONDS = 24 * 60 * 60 * 1_000
 
-/** Lifetime of a locally minted cookie; the Host rejects longer-lived ones. */
-export const WEB_COOKIE_MAX_AGE_DAYS = 29
+/** Lifetime of a locally minted cookie. Cookies are minted per request, so one
+ * day covers the immediate call while staying under any legal Host setting
+ * (`cookieMaxAgeDays` defaults to 30 and accepts values down to 1). */
+export const WEB_COOKIE_MAX_AGE_DAYS = 1
 
 /** @returns the credential store path for the current DSH home. */
 export function credentialsPath(): string {

@@ -274,7 +274,7 @@ forward(chatId, label, request, next)
 { "chatId": "oc_…", "sessionId": "session-…", "text": "…", "label": "…", "messageId": "om_…" }
 ```
 
-- **鉴权**：Web 网关的 browser-session cookie（authority 绑定，29 天内）+ `Authorization: Bearer <token>`；token 每次挂载随机生成，写 0600 文件，卸载只删自己写入的内容。`scripts/dispatch.mjs` 每次按发现到的 authority 现签 cookie，不落盘。
+- **鉴权**：Web 网关的 browser-session cookie（authority 绑定；每次现签、1 天有效）+ `Authorization: Bearer <token>`；token 每次挂载随机生成，写 0600 文件，卸载只删自己写入的内容。`scripts/dispatch.mjs` 每次按发现到的 authority 现签 cookie，不落盘。
 - **chat 边界**：`chatId` 必须命中 `allowedChats`（无条件，不因空而放行）。
 - **校验**：body 必须是对象；`text` 非空；超过 64 KiB 返回 413；未知 session 由宿主拒绝。
 - **图片**：body 可选 `images: [{ mediaType?, data, name? }]`（base64）；最多 4 张、单张 ≤10 MB、总量 ≤16 MB。插件按字节嗅探格式，声明的 `mediaType` 必须一致；目标模型不支持图片时返回 400。
