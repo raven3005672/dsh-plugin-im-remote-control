@@ -72,6 +72,8 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 | [`src/questions.ts`](../src/questions.ts) | 提问待决表：`user-questions/request` 竞速、多题聚合、5 分钟撤卡、`/answer` |
 | [`src/cards.ts`](../src/cards.ts) | 纯函数卡片构造（审批/提问/结果/关闭）+ 按钮值解析 |
 | [`src/replies.ts`](../src/replies.ts) | 引用回复路由表 + 中控回执抑制规则 |
+| [`src/chunks.ts`](../src/chunks.ts) | 回帖分片：自然边界、代理对安全、字符/JSON 字节预算 |
+| [`src/send.ts`](../src/send.ts) | 按分片顺序发送飞书文本消息，返回所有消息 id |
 | [`src/inbound.ts`](../src/inbound.ts) | 入站内容解析：`text` / `image` / `post` |
 | [`src/images.ts`](../src/images.ts) | 图片签名嗅探 + 单张/单条上限 |
 | [`src/web-auth.ts`](../src/web-auth.ts) | 脚本用的 Web 网关 cookie 签发（读 credentials 的 browser-session secret） |
@@ -168,7 +170,8 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 | 普通飞书消息 | `replyTo(messageId)`：引用用户原消息的线程回复 |
 
 - 空文本 + `completed` 不发；`error` / `aborted` / `blocked` 等且无文本时发一句原因。
-- 文本超过 3500 字符按开头截断，后缀「…（已截断）」。
+- **长回复分片**：`sendToChat` / `replyTo` 都经 `sendFeishuText`，超过 8000 字符或内容 JSON 超过 64 KB 时按空行、换行、句号等自然边界（必要时硬切、不拆代理对）分成多条连续发送；不截断、不加标记、不丢字符。每条分片的消息 id 都返回，`turn/end` 将其全部记入 `QuotedRoutes`。分片是独立消息，跨片的 Markdown 排版不保证连续。
+- 飞书文本消息请求体上限 150 KB，卡片/富文本 30 KB；分片预算远低于 150 KB（外层请求还会二次转义 content JSON）。
 
 ### 5.4 中控回执抑制
 
@@ -308,7 +311,7 @@ forward(chatId, label, request, next)
 |---|---|---|
 | 审批等待 | 120s | 超时 `rejected`（fail-closed），回帖告知 |
 | 提问等待 | 300s | 超时只撤卡片，不替你回答 |
-| 回帖文本上限 | 3500 字符 | 截断并标记 |
+| 回帖分片 | 每条 ≤8000 字符、内容 JSON ≤64 KB | 超过按自然边界多消息连续发送，不截断；所有分片 id 进引用路由 |
 | 引用路由 | 24h / 200 条 | 同 chat 才匹配 |
 | 消息去重 | 500 条 | 内存 LRU |
 | 图片（入站） | 单张 10 MB、单条 4 张 | PNG/JPEG/GIF/WebP；超限/失败在文本里说明 |
@@ -336,12 +339,13 @@ forward(chatId, label, request, next)
 ```sh
 npm run typecheck
 npm run build
-npm run smoke          # 全部 smoke（配置解析 + 审批 + 卡片 + 引用 + 图片 + 客户端）
+npm run smoke          # 全部 smoke（配置解析 + 审批 + 卡片 + 引用 + 图片 + 长回复分片 + 客户端）
 npm run smoke-approval # 审批竞速 / 超时 / abort / 陌生 chat / 卡片结算
 npm run smoke-cards    # 卡片形状 / 按钮值 / 提问聚合 / 超时 / 路由动作
 npm run smoke-replies  # 引用路由表 + 回执抑制规则
 npm run smoke-images   # 入站解析（text/image/post）+ 图片格式嗅探
 npm run smoke-web-auth # browser-session secret 解析 + cookie 签发格式
+npm run smoke-chunks   # 长回复分片（自然边界/代理对/字节上限）+ 顺序发送 + reply 分支
 npm run smoke-client   # 设置页渲染
 npm run verify         # 以上全部
 npm run rehearsal      # 真实 mount：token 0600、401/403/413/202、卸载清理

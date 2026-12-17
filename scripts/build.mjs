@@ -54,6 +54,8 @@ const SIDE_ENTRIES = [
   { source: 'src/inbound.ts', outfile: 'lib/inbound.js' },
   { source: 'src/images.ts', outfile: 'lib/images.js' },
   { source: 'src/web-auth.ts', outfile: 'lib/web-auth.js' },
+  { source: 'src/chunks.ts', outfile: 'lib/chunks.js' },
+  { source: 'src/send.ts', outfile: 'lib/send.js' },
 ]
 
 for (const entry of SIDE_ENTRIES) {

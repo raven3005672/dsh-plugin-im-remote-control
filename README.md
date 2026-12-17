@@ -4,7 +4,7 @@
 
 设计细节（状态机、竞速、卡片协议、容量与边界）见 [docs/DESIGN.md](docs/DESIGN.md)。
 
-当前版本 **0.3.0**（2026-12-15）；版本说明与历史见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **0.3.1**（2026-12-17）；版本说明与历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 > 当前版本只交付 **direct 模式**：插件自己持有飞书长连接，不需要公网 IP。微信接入和 gateway 冷启动模式**尚未交付**，代码保留但未启用（见「路线图」）。
 
@@ -228,7 +228,7 @@ DSH 的 GUI 认证（回环绑定、每进程随机启动 token、签名 browser
 
 - **图片**：支持图片消息和富文本里的图片，按字节识别 PNG/JPEG/GIF/WebP；单张上限 10 MB、单条最多 4 张。下载失败/格式不支持/超限时会在文本里留一条说明，不会静默丢图。**模型必须支持图片输入**（`inputModalities` 含 `image`），否则宿主会拒绝并回「当前会话模型不支持图片输入」。
 - **文件**（非图片）不会转发。
-- **回帖只发最后一步**的 assistant 文本，过程叙述不发；超过 3500 字符按开头截断（飞书文本上限是 150 KB，这个值是本插件自己的上限）。
+- **回帖只发最后一步**的 assistant 文本，过程叙述不发。**长回复不截断**：单条超过 8000 字符（且 `{"text":…}` 内容 JSON 超过 64 KB）时，按空行、换行、句号等自然边界自动分成多条飞书文本消息，按顺序连续发送；所有分片的消息 id 都会记入引用路由，引用任意一条仍能回到原会话。分片是独立消息，跨分片的 Markdown 代码块/表格会分开显示。飞书文本消息请求体上限是 150 KB（卡片/富文本 30 KB），分片远低于这两个上限。
 - 回合以 `error` / `aborted` / `blocked` 等原因结束且没有文本时，会回一句「回合出错/被中止」，而不是静默。
 - **一个实例只驱动一个 `sessionId`**；一个飞书应用只能有一条长连接（不要再同时跑外部 bridge）。
 - 审批只对 `ask` 档生效；群聊里**被 allowlist 允许的成员**都能批准同一个群里的审批，要更严格就只配 `allowedUsers` 一个人。
@@ -283,13 +283,13 @@ DSH 的 GUI 认证（回环绑定、每进程随机启动 token、签名 browser
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm run build       # lib/index.js + lib/client.js + lib/approval.js + lib/cards.js + lib/questions.js + lib/replies.js + lib/inbound.js + lib/images.js + lib/web-auth.js + lib/platform.mjs
-npm run smoke       # 配置解析 + 审批 + 卡片 + 提问聚合 + 引用路由 + 入站/图片识别 + web 鉴权 + 客户端渲染
+npm run build       # lib/index.js + lib/client.js + lib/approval.js + lib/cards.js + lib/questions.js + lib/replies.js + lib/inbound.js + lib/images.js + lib/web-auth.js + lib/chunks.js + lib/send.js + lib/platform.mjs
+npm run smoke       # 配置解析 + 审批 + 卡片 + 提问聚合 + 引用路由 + 入站/图片识别 + web 鉴权 + 长回复分片 + 客户端渲染
 npm run rehearsal   # 真实 mount 演练：假凭据 + 临时路径，验证 token/路由/鉴权/卸载（会连一次飞书）
 npm run verify      # typecheck + build + smoke
 ```
 
-产物：`lib/index.js`（Host）、`lib/client.js`（设置页）、`lib/approval.js`、`lib/cards.js`、`lib/questions.js`、`lib/replies.js`、`lib/inbound.js`、`lib/images.js`、`lib/web-auth.js`（状态机与纯函数，独立产物供测试）、`lib/platform.mjs`（脚本用的平台适配）；`icon.png` 是插件列表图标（256×256 PNG，宿主限制 ≤256 KiB）。`src/gateway/` 是暂停的网关源码，不构建、不随包发布。
+产物：`lib/index.js`（Host）、`lib/client.js`（设置页）、`lib/approval.js`、`lib/cards.js`、`lib/questions.js`、`lib/replies.js`、`lib/inbound.js`、`lib/images.js`、`lib/web-auth.js`、`lib/chunks.js`、`lib/send.js`（状态机与纯函数，独立产物供测试）、`lib/platform.mjs`（脚本用的平台适配）；`icon.png` 是插件列表图标（256×256 PNG，宿主限制 ≤256 KiB）。`src/gateway/` 是暂停的网关源码，不构建、不随包发布。
 
 目录：
 
@@ -302,6 +302,8 @@ src/replies.ts        引用回复路由表 + 中控回执抑制规则
 src/inbound.ts        入站内容解析（text / image / post）
 src/images.ts         图片格式嗅探 + 大小/数量上限
 src/web-auth.ts       DSH Web 网关 cookie 签发（脚本调用本地路由用）
+src/chunks.ts         回帖分片（自然边界、代理对安全、字节上限）
+src/send.ts           按分片顺序调用飞书文本消息 API
 src/types.ts          手写的窄契约（只描述本插件用到的宿主接口）
 src/client/           设置页（settings.section）
 src/gateway/          暂停的网关源码（不构建）

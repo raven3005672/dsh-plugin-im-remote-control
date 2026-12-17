@@ -217,6 +217,19 @@ admitted om_… → session-… (direct)
 - 两个触发点：`admit()`（任意允许的入站消息）和 60s 看门狗（空闲也能自愈）。
 - `npm run verify` 全绿；当前运行实例是重启后的新 mount，token 已恢复；自愈代码在下一次重启/重挂载后生效。
 
+## 2026-12-17 长回复分片（修复 3500 字符截断）
+
+- **根因**：`MAX_REPLY_CHARS = 3500` 是插件自己设的上限（README 自己就写着飞书文本上限 150 KB），不是飞书限制；`sendToChat` / `replyTo` 在超长时按开头截断并加「…（已截断）」。飞书里那条 3500 字符的 app 消息就是这个路径产生的。
+- **修复**：
+  - `src/chunks.ts`：每条 ≤8000 字符、内容 JSON ≤64 KB；优先空行/换行/句号等自然边界，必要时按码点硬切（不拆代理对），拼接后与原文逐字一致；空文本不产生分片。
+  - `src/send.ts`：按分片顺序调用飞书文本 API，返回所有 message id；`sendToChat` / `replyTo` 改用它；`turn/end` 把所有分片 id 都记入 `QuotedRoutes`，引用任意分片都能回到原会话。
+  - 新增 `scripts/smoke-chunks.mjs`（自然边界、代理对、字节上限、发送顺序、create/reply 两个分支）。
+- **验证（2026-12-17，真实飞书凭据，用新 `lib/send.js`）**：
+  - create 路径：13,510 字符 → 2 条（7,991 + 5,519）；按 message id 从飞书逐条取回并拼接，**逐字一致**。
+  - reply 路径：9,319 字符 → 2 条（7,983 + 1,336）线程回复；确认 parent/root 指向用户消息，拼接**逐字一致**。
+  - `npm run verify` 全绿。
+- **注意**：当前运行中的 DSH 进程仍加载旧 `lib/index.js`，需要重启 / 重载插件后生效；飞书里会看到上面两组测试长消息（可忽略）。
+
 ## 2026-12-15 dispatch 需要 Web 网关 cookie（审查临时修复）
 
 **现象**：当前 DSH 版本对所有 HTTP 路由（含插件 `/im-remote-control/*`）要求 browser-session cookie；`dispatch.mjs` 只带 Bearer 时网关直接 401（body 是 `unauthorized`），插件的 Bearer 校验根本到不了。

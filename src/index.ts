@@ -41,6 +41,7 @@ import {
 import { parseAnswerCommand, QuestionRegistry } from './questions.ts'
 import type { QuestionCommand, QuestionNotice } from './questions.ts'
 import { QuotedRoutes, suppressesReceipt } from './replies.ts'
+import { sendFeishuText } from './send.ts'
 import type {
   HostContext,
   PromptContentPart,
@@ -111,9 +112,6 @@ const IDLE_EMOJI = 'Get'
 
 /** Queued-behind-a-running-turn marker (飞书「稍等」). */
 const BUSY_EMOJI = 'OneSecond'
-
-/** Feishu rejects oversized text bodies; long answers are truncated, not split. */
-const MAX_REPLY_CHARS = 3500
 
 /** Remembered message ids used for redelivery deduplication. */
 const SEEN_LIMIT = 500
@@ -521,30 +519,17 @@ function mount(ctx: HostContext, config: RawConfig): void {
   }
 
   /**
-   * Fit text into one Feishu body.
-   * @param text - message body.
-   * @returns the body, shortened with an explicit marker when it was too long.
-   */
-  function truncate(text: string): string {
-    const suffix = '\n…（已截断）'
-    const budget = MAX_REPLY_CHARS - suffix.length
-    return text.length > MAX_REPLY_CHARS ? `${text.slice(0, budget)}${suffix}` : text
-  }
-
-  /**
-   * Send text to one chat, truncating what Feishu would reject.
+   * Send text to one chat, splitting long replies into ordered Feishu messages.
    * @param chatId - target chat.
-   * @param text - message body.
+   * @param text - full message body.
+   * @returns every message id created, in send order.
    */
-  async function sendToChat(chatId: string, text: string): Promise<string | undefined> {
-    const body = truncate(text)
-    const response = await feishu.im.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: { receive_id: chatId, msg_type: 'text', content: JSON.stringify({ text: body }) },
+  async function sendToChat(chatId: string, text: string): Promise<string[]> {
+    return await sendFeishuText(feishu, chatId, text, {
+      onSent: ({ index, count, chars }) => {
+        logLine('info', `sent ${String(chars)} chars to ${chatId}${count > 1 ? ` (${String(index + 1)}/${String(count)})` : ''}`)
+      },
     })
-    const messageId = (response as { data?: { message_id?: string } }).data?.message_id
-    logLine('info', `sent ${String(body.length)} chars to ${chatId}`)
-    return messageId
   }
 
     /** Mark an accepted message with a Feishu emoji reaction instead of a reply. */
@@ -567,23 +552,23 @@ function mount(ctx: HostContext, config: RawConfig): void {
 
   /**
    * Reply inside the triggering message's thread, or send standalone.
+   * Long replies become several replies; every message id is returned.
    * @param messageId - Feishu message id; empty means "send to the chat".
    * @param chatId - target chat.
-   * @param text - short status text.
+   * @param text - full reply text.
+   * @returns every message id Feishu returned, in send order.
    */
-  async function replyTo(messageId: string | undefined, chatId: string, text: string): Promise<string | undefined> {
+  async function replyTo(messageId: string | undefined, chatId: string, text: string): Promise<string[]> {
     try {
-      if (messageId !== undefined && messageId !== '') {
-        const response = await feishu.im.message.reply({
-          path: { message_id: messageId },
-          data: { msg_type: 'text', content: JSON.stringify({ text: truncate(text) }) },
-        })
-        return (response as { data?: { message_id?: string } }).data?.message_id
-      }
-      return await sendToChat(chatId, text)
+      return await sendFeishuText(feishu, chatId, text, {
+        ...(messageId !== undefined && messageId !== '' ? { replyToMessageId: messageId } : {}),
+        onSent: ({ index, count, chars }) => {
+          logLine('info', `sent ${String(chars)} chars to ${chatId}${count > 1 ? ` (${String(index + 1)}/${String(count)})` : ''}`)
+        },
+      })
     } catch (error) {
       logLine('warn', `reply failed: ${String(error)}`)
-      return undefined
+      return []
     }
   }
 
@@ -1099,9 +1084,9 @@ function mount(ctx: HostContext, config: RawConfig): void {
               ? ''
               : `【${state.label ?? '本会话'}】${describeTurnEnd(reason)}`)
         if (replyOnTurnEnd && !receipt && body !== '') {
-          void replyTo(state.topLevel === true ? undefined : state.messageId, state.chatId, body).then((sentId) => {
-            // A quoted reply to this result belongs to the session that produced it.
-            if (sentId !== undefined) {
+          void replyTo(state.topLevel === true ? undefined : state.messageId, state.chatId, body).then((sentIds) => {
+            // A quoted reply to any chunk of this result belongs to the session that produced it.
+            for (const sentId of sentIds) {
               quotedRoutes.remember(sentId, {
                 sessionId: session.id,
                 chatId: state.chatId,
