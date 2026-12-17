@@ -63,6 +63,8 @@ assert.ok(status, 'status route registered')
 }
 const dispatch = routes.get('/im-remote-control/dispatch')
 assert.ok(dispatch, 'dispatch route registered')
+const sendAudio = routes.get('/im-remote-control/send-audio')
+assert.ok(sendAudio, 'send-audio route registered')
 assert.ok(listeners.has('approval/request'), 'approval waterfall listener registered')
 assert.ok(listeners.has('session/event'), 'session event listener registered')
 
@@ -83,10 +85,14 @@ function request({ body = '', authorization, method = 'POST' } = {}) {
   return { req, res }
 }
 
-async function call(options) {
+async function callRoute(route, options) {
   const { req, res } = request(options)
-  await dispatch.handler(req, res)
+  await route.handler(req, res)
   return res
+}
+
+async function call(options) {
+  return await callRoute(dispatch, options)
 }
 
 // No token → 401.
@@ -118,6 +124,25 @@ assert.equal((await call({
 assert.equal(prompts.length, 2)
 // Oversized body (over the 24 MB dispatch cap) → 413.
 assert.equal((await call({ body: 'x'.repeat(25 * 1024 * 1024), authorization: `Bearer ${token}` })).status, 413)
+// send-audio: auth, chat allowlist and audio-path validation all run before
+// any Feishu upload; none of these requests should reach the network.
+assert.equal((await callRoute(sendAudio, { body: '{}' })).status, 401)
+assert.equal((await callRoute(sendAudio, {
+  body: JSON.stringify({ chatId: 'oc_allowed', path: '/tmp/not-audio.txt' }),
+  authorization: `Bearer ${token}`,
+})).status, 400)
+assert.equal((await callRoute(sendAudio, {
+  body: JSON.stringify({ chatId: 'oc_evil', path: '/tmp/voice.opus' }),
+  authorization: `Bearer ${token}`,
+})).status, 403)
+assert.equal((await callRoute(sendAudio, {
+  body: JSON.stringify({ chatId: 'oc_allowed', path: 'relative/voice.opus' }),
+  authorization: `Bearer ${token}`,
+})).status, 400)
+assert.equal((await callRoute(sendAudio, {
+  body: JSON.stringify({ chatId: 'oc_allowed' }),
+  authorization: `Bearer ${token}`,
+})).status, 400)
 
 const log = readFileSync(process.env.IMRC_LOG_PATH, 'utf8')
 assert.match(log, /direct mode: listening for Feishu events/u, 'mount reached the connection step')

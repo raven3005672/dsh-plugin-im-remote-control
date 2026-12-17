@@ -43,6 +43,7 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
   │    └─ turn/end           → 回帖 / 记引用路由 / 抑制中控回执
   └─ ctx.webServer
        ├─ POST /im-remote-control/dispatch   Web cookie + Bearer + chat allowlist
+       ├─ POST /im-remote-control/send-audio Web cookie + Bearer + chat allowlist (audio/file)
        ├─ POST /im-remote-control/check      x-imrc-check: 1，只读探测
        └─ GET  /im-remote-control/status     布尔状态 + secret 末四位
 ```
@@ -60,20 +61,21 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 | `session/event` | `user/message`（rpcId 绑定）、`assistant/message`（文本）、`turn/end`（回帖） |
 | `approval/request` | 审批瀑布流；`prepend` 抢在浏览器应答器之前 |
 | `user-questions/request` | 结构化提问瀑布流；同样 `prepend` |
-| `ctx.webServer.register` | dispatch / check / status 三条本地路由 |
+| `ctx.webServer.register` | dispatch / check / status / send-audio 四条本地路由 |
 | `settings` | 设置页读写 profile 行；`role('secret')` 让密钥只写 |
 
 ## 3. 模块
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](../src/index.ts) | 入口：配置解析、WS 长连接、入站路由、投递、回帖、dispatch/check/status、探测 |
+| [`src/index.ts`](../src/index.ts) | 入口：配置解析、WS 长连接、入站路由、投递、回帖、dispatch/check/status/send-audio、探测 |
 | [`src/approval.ts`](../src/approval.ts) | 审批待决表：短 id、120s 超时、竞速、`ownLifetime`、卡片结算 |
 | [`src/questions.ts`](../src/questions.ts) | 提问待决表：`user-questions/request` 竞速、多题聚合、5 分钟撤卡、`/answer` |
 | [`src/cards.ts`](../src/cards.ts) | 纯函数卡片构造（审批/提问/结果/关闭）+ 按钮值解析 |
 | [`src/replies.ts`](../src/replies.ts) | 引用回复路由表 + 中控回执抑制规则 |
 | [`src/chunks.ts`](../src/chunks.ts) | 回帖分片：自然边界、代理对安全、字符/JSON 字节预算 |
 | [`src/send.ts`](../src/send.ts) | 按分片顺序发送飞书文本消息，返回所有消息 id |
+| [`src/audio.ts`](../src/audio.ts) | 上传本机音频：Opus 发语音消息，其他音频发文件消息 |
 | [`src/inbound.ts`](../src/inbound.ts) | 入站内容解析：`text` / `image` / `post` |
 | [`src/images.ts`](../src/images.ts) | 图片签名嗅探 + 单张/单条上限 |
 | [`src/web-auth.ts`](../src/web-auth.ts) | 脚本用的 Web 网关 cookie 签发（读 credentials 的 browser-session secret） |
@@ -284,6 +286,17 @@ forward(chatId, label, request, next)
 - **行为**：`sessionController.prompt(mode:'queue')`，content 为 `[text, ...images]`，登记 `requests`（`dispatched: true`、label、messageId）；成功 202。
 - **中控零输出**：dispatch 成功后 120s 内，中控会话的回合结果被抑制（见 §5.4），执行会话的结果正常回帖并带 `【label】`。
 
+## 9.1 出站音频
+
+`POST /im-remote-control/send-audio`
+
+- body：`{ chatId, path }`；`path` 必须绝对路径且是音频扩展名，文件 ≤30 MB。
+- 鉴权：Web 网关 cookie + `Authorization: Bearer <token>`，`chatId` 必须在 `allowedChats`。
+- `Ogg Opus`（`OggS` + `OpusHead`）→ 上传 `file_type=opus`，发送 `msg_type=audio`（原生语音）；其他音频 → 上传 `stream`，发送 `msg_type=file`。
+- 需要应用权限 `im:resource`（上传）与 `im:message`（发送）。失败返回 400（输入）或 502（飞书 API）。
+- 脚本 `scripts/send-audio.mjs <chat_id> <audio_path>` 复用 `dispatch.mjs` 的 token/cookie 鉴权。
+- 仅出站；入站 `audio` 仍由 `admit()` 拒绝（回「目前只支持文本和图片消息」）。
+
 ## 10. 配置与设置页
 
 优先级：**profile 行 → legacy 顶层字段 → 共享文件**。
@@ -301,7 +314,7 @@ forward(chatId, label, request, next)
 - **同一系统用户下的进程互相信任**：token / 配置 / 会话日志都是 0600；token 挡的是其他用户和随手脚本。
 - **allowlist fail-closed**：类型写错直接报错；空 allowlist 不连飞书。
 - **chat 归属**：审批/提问 id 只能被对应 chat 结算；卡片点击同时校验 operator 和 chat。
-- **路由鉴权**：Web 网关的 browser-session cookie 覆盖所有 HTTP 路由（包括插件路由）；插件再要求 dispatch 的 Bearer、`/check` 的自定义头。`/status` 只返回布尔和末四位。默认只监听回环。
+- **路由鉴权**：Web 网关的 browser-session cookie 覆盖所有 HTTP 路由（包括插件路由）；插件再要求 dispatch/send-audio 的 Bearer（send-audio 另有 chat allowlist）、`/check` 的自定义头。`/status` 只返回布尔和末四位。默认只监听回环。
 - **密钥**：`role('secret')` 只写不回显；Host 之外只出现「已配置（****末四位）」。
 - **日志**：不记录消息正文，只记录长度、id 前缀、结果。
 
@@ -316,6 +329,7 @@ forward(chatId, label, request, next)
 | 消息去重 | 500 条 | 内存 LRU |
 | 图片（入站） | 单张 10 MB、单条 4 张 | PNG/JPEG/GIF/WebP；超限/失败在文本里说明 |
 | 图片（dispatch） | 单张 10 MB、总量 16 MB、最多 4 张 | base64；目标模型必须支持 image |
+| 音频（出站） | 单文件 ≤30 MB | Ogg Opus → 原生语音；其他音频 → 文件消息；需 `im:resource` |
 | dispatch 回执抑制 | 120s | 只作用于中控会话的非 quoted/dispatched 回合 |
 | 探测超时 | 10s | token / bot / 会话列表三次调用 |
 | 卡片按钮有效期 | 审批 120s / 提问 300s | 卡片 note 标注 |
@@ -339,13 +353,14 @@ forward(chatId, label, request, next)
 ```sh
 npm run typecheck
 npm run build
-npm run smoke          # 全部 smoke（配置解析 + 审批 + 卡片 + 引用 + 图片 + 长回复分片 + 客户端）
+npm run smoke          # 全部 smoke（配置解析 + 审批 + 卡片 + 引用 + 图片 + 长回复分片 + 音频发送 + 客户端）
 npm run smoke-approval # 审批竞速 / 超时 / abort / 陌生 chat / 卡片结算
 npm run smoke-cards    # 卡片形状 / 按钮值 / 提问聚合 / 超时 / 路由动作
 npm run smoke-replies  # 引用路由表 + 回执抑制规则
 npm run smoke-images   # 入站解析（text/image/post）+ 图片格式嗅探
 npm run smoke-web-auth # browser-session secret 解析 + cookie 签发格式
 npm run smoke-chunks   # 长回复分片（自然边界/代理对/字节上限）+ 顺序发送 + reply 分支
+npm run smoke-audio    # 出站音频（Opus→语音/其他→文件/上限/失败路径）
 npm run smoke-client   # 设置页渲染
 npm run verify         # 以上全部
 npm run rehearsal      # 真实 mount：token 0600、401/403/413/202、卸载清理

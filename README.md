@@ -21,6 +21,7 @@
 | 审批转发 | `ask` 档会话的审批以**卡片**发到飞书，点按钮或回 `/approve` / `/deny` 决定，与桌面弹窗竞速 |
 | 卡片提问 | `ask_user_question`（选方案、计划确认）以**卡片**发到飞书，选项即按钮；多选/自定义用 `/answer` |
 | 图片输入 | 飞书图片/富文本图片下载后作为 `image` part 投给模型（PNG/JPEG/GIF/WebP，单张 ≤10 MB，单条最多 4 张） |
+| 音频发送（出站） | 本机音频上传后发到飞书：Opus 为原生语音消息，其他音频为文件消息（≤30 MB）；入站音频仍不支持 |
 | 引用回复路由 | 引用机器人某条结果回复时，消息回到**产生该结果的会话**，而不是中控 |
 | 设置页 | 中控会话、允许用户、飞书凭据（只写 + 掩码状态 + 清除）、渠道开关、配置探测（设置 → 远程控制） |
 | `/whoami` | 返回发送者 open_id，用于配置 allowlist |
@@ -86,7 +87,7 @@ dsh plugin --profile <profile> add /path/to/dsh-plugin-im-remote-control
 ### 飞书应用准备
 
 1. 在[飞书开放平台](https://open.feishu.cn/app)创建**企业自建应用**，开启「机器人」能力。
-2. 权限：接收消息（`im:message`、`im:message.group_msg`）、以应用身份发消息（`im:message:send_as_bot`）。
+2. 权限：接收消息（`im:message`、`im:message.group_msg`）、以应用身份发消息（`im:message:send_as_bot`）；发送本机音频（出站）还需要资源上传（`im:resource`）。
 3. 事件订阅选**长连接**，订阅 `im.message.receive_v1`。这一步不需要公网地址。图片下载走「获取消息中的资源文件」，`im:message` 权限已够。
 4. **回调配置**页把 `card.action.trigger` 也设为**长连接**（这是「卡片回传交互」，不在事件订阅页）。少了这一步，点卡片按钮会报 `200340`。
 5. 发布版本，把机器人加进目标会话，或者在私聊里使用。
@@ -189,6 +190,7 @@ agent 调用 `ask_user_question`（选方案、确认计划、补充缺失信息
 | `POST /im-remote-control/dispatch` | 中控把任务投给任意会话 | Web 网关 cookie + `Authorization: Bearer <token>`，且 `chatId` 必须在 `allowedChats` 里 |
 | `POST /im-remote-control/check` | 设置页的只读配置探测（3 次飞书调用） | Web 网关 cookie + 自定义头 `x-imrc-check: 1` |
 | `GET /im-remote-control/status` | 设置页读取「哪些字段已配置」 | Web 网关 cookie（只返回布尔值 + App Secret 掩码 `****abcd`） |
+| `POST /im-remote-control/send-audio` | 把本机音频上传并发送到 allowlisted 会话（Opus→语音，其他→文件） | Web 网关 cookie + `Authorization: Bearer <token>`，且 `chatId` 必须在 `allowedChats` 里 |
 
 `dispatch` 的 body 也可以带图片（最多 4 张、单张 ≤10 MB、总量 ≤16 MB）：
 
@@ -207,9 +209,25 @@ node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] -
 
 token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（0600，卸载即删）。[scripts/dispatch.mjs](scripts/dispatch.mjs) 会自动读它；手工调用必须自己带上。npm 安装后脚本位于 `node_modules/dsh-plugin-im-remote-control/scripts/dispatch.mjs`，仓库内是 `scripts/dispatch.mjs`。
 
-**当前 DSH 的 Web 网关要求 browser-session cookie**（绑定 `Host: <authority>`、HMAC 签名），插件注册的这三条路由也在网关之后，所以本地脚本除了 Bearer / 自定义头，还必须带上网关 cookie。`dispatch.mjs` 每次运行先 `discoverHost()` 找当前端口，再用 `$DSH_HOME/.credentials.yaml` 里 `client-connection/browser-session` 的 secret 现签一个 1 天的 cookie——端口变了会跟着新 authority 重新签，不依赖任何 cookie 文件；secret 缺失或格式不对时脚本直接报错退出。
+**当前 DSH 的 Web 网关要求 browser-session cookie**（绑定 `Host: <authority>`、HMAC 签名），插件注册的这些路由也在网关之后，所以本地脚本除了 Bearer / 自定义头，还必须带上网关 cookie。`dispatch.mjs` 每次运行先 `discoverHost()` 找当前端口，再用 `$DSH_HOME/.credentials.yaml` 里 `client-connection/browser-session` 的 secret 现签一个 1 天的 cookie——端口变了会跟着新 authority 重新签，不依赖任何 cookie 文件；secret 缺失或格式不对时脚本直接报错退出。
 
 `/check` 只发三个只读请求（换 token、机器人信息、会话列表），不改状态，所以没有加 token；它有 10 秒超时。`/status` 只回答「哪些字段已配置」和一个末四位掩码，任何请求都拿不到密钥明文。
+
+### 发送本机音频
+
+出站能力，需要应用权限 `im:resource`（上传）和 `im:message`（发送）。body：
+
+```json
+{ "chatId": "oc_…", "path": "/absolute/path/audio.opus" }
+```
+
+`path` 必须是绝对路径、音频扩展名，文件 ≤30 MB。Ogg Opus 以 `file_type=opus` 上传并发送 `msg_type=audio`（原生语音）；其他音频以 `stream` 上传并发送 `msg_type=file`。脚本：
+
+```sh
+node scripts/send-audio.mjs <chat_id> <audio_path>
+```
+
+npm 安装后脚本位于 `node_modules/dsh-plugin-im-remote-control/scripts/send-audio.mjs`。脚本和 `dispatch.mjs` 一样带网关 cookie + Bearer token；需要插件重启加载新构建后路由才存在。**入站音频仍不支持**（给机器人发语音仍会收到「目前只支持文本和图片消息」）。
 
 ## 安全模型
 
@@ -222,12 +240,12 @@ token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（06
 
 **web cookie 是浏览器会话凭证**：`scripts/dispatch.mjs`（以及随包附带的 `lib/web-auth.js`）会在本机读取 `$DSH_HOME/.credentials.yaml` 的 `client-connection/browser-session` secret，按当前 authority 现签 cookie；它不在仓库里，也不落盘、不打印。能读这个文件的同用户进程本来就拥有浏览器会话能力；这是同用户信任边界内的事，不要把 secret、token 或 cookie 交给不可信脚本。DSH 如果更改 cookie 格式或凭据存储位置，这个辅助需要同步更新。
 
-DSH 的 GUI 认证（回环绑定、每进程随机启动 token、签名 browser-session cookie，未认证 401、跨站 403）现在也覆盖插件注册的 `/im-remote-control/*` 路由；插件在这层之上再要求 dispatch 的 Bearer token 和 `/check` 的自定义头。因此本地脚本调用这三条路由都必须带网关 cookie（`dispatch.mjs` 会自动签发）。它们默认只出现在回环地址上；如果把 Host 绑到非回环地址，这三条路由也会跟着暴露（`/status` 最坏泄露四个布尔值和末四位掩码）。
+DSH 的 GUI 认证（回环绑定、每进程随机启动 token、签名 browser-session cookie，未认证 401、跨站 403）现在也覆盖插件注册的 `/im-remote-control/*` 路由；插件在这层之上再要求 dispatch 的 Bearer token 和 `/check` 的自定义头。因此本地脚本调用这些路由都必须带网关 cookie（`dispatch.mjs` 会自动签发）。它们默认只出现在回环地址上；如果把 Host 绑到非回环地址，这些路由也会跟着暴露（`/status` 最坏泄露四个布尔值和末四位掩码）。
 
 ## 限制与已知问题
 
 - **图片**：支持图片消息和富文本里的图片，按字节识别 PNG/JPEG/GIF/WebP；单张上限 10 MB、单条最多 4 张。下载失败/格式不支持/超限时会在文本里留一条说明，不会静默丢图。**模型必须支持图片输入**（`inputModalities` 含 `image`），否则宿主会拒绝并回「当前会话模型不支持图片输入」。
-- **文件**（非图片）不会转发。
+- **文件**（非图片）不会转发；**入站音频仍不支持**：给机器人发语音/音频会收到「目前只支持文本和图片消息」。出站音频见上文「发送本机音频」。
 - **回帖只发最后一步**的 assistant 文本，过程叙述不发。**长回复不截断**：单条超过 8000 字符（且 `{"text":…}` 内容 JSON 超过 64 KB）时，按空行、换行、句号等自然边界自动分成多条飞书文本消息，按顺序连续发送；所有分片的消息 id 都会记入引用路由，引用任意一条仍能回到原会话。分片是独立消息，跨分片的 Markdown 代码块/表格会分开显示。飞书文本消息请求体上限是 150 KB（卡片/富文本 30 KB），分片远低于这两个上限。
 - 回合以 `error` / `aborted` / `blocked` 等原因结束且没有文本时，会回一句「回合出错/被中止」，而不是静默。
 - **一个实例只驱动一个 `sessionId`**；一个飞书应用只能有一条长连接（不要再同时跑外部 bridge）。
@@ -283,13 +301,13 @@ DSH 的 GUI 认证（回环绑定、每进程随机启动 token、签名 browser
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm run build       # lib/index.js + lib/client.js + lib/approval.js + lib/cards.js + lib/questions.js + lib/replies.js + lib/inbound.js + lib/images.js + lib/web-auth.js + lib/chunks.js + lib/send.js + lib/platform.mjs
-npm run smoke       # 配置解析 + 审批 + 卡片 + 提问聚合 + 引用路由 + 入站/图片识别 + web 鉴权 + 长回复分片 + 客户端渲染
+npm run build       # lib/index.js + lib/client.js + lib/approval.js + lib/cards.js + lib/questions.js + lib/replies.js + lib/inbound.js + lib/images.js + lib/web-auth.js + lib/chunks.js + lib/send.js + lib/audio.js + lib/platform.mjs
+npm run smoke       # 配置解析 + 审批 + 卡片 + 提问聚合 + 引用路由 + 入站/图片识别 + web 鉴权 + 长回复分片 + 音频发送 + 客户端渲染
 npm run rehearsal   # 真实 mount 演练：假凭据 + 临时路径，验证 token/路由/鉴权/卸载（会连一次飞书）
 npm run verify      # typecheck + build + smoke
 ```
 
-产物：`lib/index.js`（Host）、`lib/client.js`（设置页）、`lib/approval.js`、`lib/cards.js`、`lib/questions.js`、`lib/replies.js`、`lib/inbound.js`、`lib/images.js`、`lib/web-auth.js`、`lib/chunks.js`、`lib/send.js`（状态机与纯函数，独立产物供测试）、`lib/platform.mjs`（脚本用的平台适配）；`icon.png` 是插件列表图标（256×256 PNG，宿主限制 ≤256 KiB）。`src/gateway/` 是暂停的网关源码，不构建、不随包发布。
+产物：`lib/index.js`（Host）、`lib/client.js`（设置页）、`lib/approval.js`、`lib/cards.js`、`lib/questions.js`、`lib/replies.js`、`lib/inbound.js`、`lib/images.js`、`lib/web-auth.js`、`lib/chunks.js`、`lib/send.js`、`lib/audio.js`（状态机与纯函数，独立产物供测试）、`lib/platform.mjs`（脚本用的平台适配）；`icon.png` 是插件列表图标（256×256 PNG，宿主限制 ≤256 KiB）。`src/gateway/` 是暂停的网关源码，不构建、不随包发布。
 
 目录：
 
@@ -304,11 +322,12 @@ src/images.ts         图片格式嗅探 + 大小/数量上限
 src/web-auth.ts       DSH Web 网关 cookie 签发（脚本调用本地路由用）
 src/chunks.ts         回帖分片（自然边界、代理对安全、字节上限）
 src/send.ts           按分片顺序调用飞书文本消息 API
+src/audio.ts          本机音频上传 + 原生语音/文件消息发送
 src/types.ts          手写的窄契约（只描述本插件用到的宿主接口）
 src/client/           设置页（settings.section）
 src/gateway/          暂停的网关源码（不构建）
 src/platform/         平台适配（发现 host 端口、启动应用、登录服务）
-scripts/              build / smoke / rehearsal / dispatch / mode
+scripts/              build / smoke / rehearsal / dispatch / send-audio / mode
 docs/DESIGN.md        设计文档：架构、状态机、卡片协议、时限与边界
 docs/HANDOFF.md       交接文档：设计决定、接口事实、未做事项
 ```

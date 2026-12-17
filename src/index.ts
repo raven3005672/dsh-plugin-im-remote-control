@@ -25,12 +25,13 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import type { IncomingMessage } from 'node:http'
 import * as Lark from '@larksuiteoapi/node-sdk'
 import z from '@deepseek-ai/schemastery'
 import { ApprovalRegistry, parseApprovalCommand } from './approval.ts'
 import type { ApprovalCommand, ApprovalNotice } from './approval.ts'
+import { AudioSendError, isAudioFileName, sendFeishuAudio } from './audio.ts'
 import {
   approvalCard,
   approvalResolvedCard,
@@ -150,6 +151,9 @@ const CHECK_PATH = '/im-remote-control/check'
 
 /** Settings-page status route: which non-secret facts the Host resolved. */
 const STATUS_PATH = '/im-remote-control/status'
+
+/** Local route that uploads one audio file and sends it to an allowlisted chat. */
+const SEND_AUDIO_PATH = '/im-remote-control/send-audio'
 
 /**
  * Harness home: `$DSH_HOME` when the deployment sets one, else `~/.dsh`. The
@@ -1293,6 +1297,66 @@ function mount(ctx: HostContext, config: RawConfig): void {
       res.writeHead(202, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: true, requestId }))
     },
   }), 'im-remote-control: dispatch route')
+
+  // Outbound audio: upload one local audio file and send it to an allowlisted
+  // chat. Opus files become native voice messages; other audio files are sent
+  // as file messages. Inbound audio is still rejected by admit().
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: SEND_AUDIO_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        res.writeHead(405).end()
+        return
+      }
+      if (!authorized(req)) {
+        res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Bearer token required (see ~/.dsh/im-remote-control.token)' }))
+        return
+      }
+      const raw = await readBody(req, 64 * 1024)
+      if (raw === undefined) {
+        res.writeHead(413).end()
+        return
+      }
+      let body: { chatId?: unknown; path?: unknown } = {}
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        body = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? parsed as typeof body
+          : {}
+      } catch {
+        body = {}
+      }
+      const chatId = asString(body.chatId)
+      const filePath = asString(body.path)
+      if (chatId === '' || filePath === '') {
+        res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'chatId and path are required' }))
+        return
+      }
+      if (!allowedChats.has(chatId)) {
+        res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'chatId is not in allowedChats' }))
+        return
+      }
+      if (!isAbsolute(filePath)) {
+        res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'path must be absolute' }))
+        return
+      }
+      if (!isAudioFileName(filePath)) {
+        res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({
+          error: 'path must be an audio file (.opus, .ogg, .wav, .mp3, .m4a, .aac, .flac, .amr, .aiff, .aif, .caf, .webm)',
+        }))
+        return
+      }
+      try {
+        const result = await sendFeishuAudio(feishu, chatId, filePath)
+        logLine('info', `sent audio ${result.fileName} (${String(result.bytes)} bytes) to ${chatId} as ${result.kind}`)
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: true, ...result }))
+      } catch (error) {
+        const status = error instanceof AudioSendError ? error.status : 500
+        res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: false, error: String(error) }))
+      }
+    },
+  }), 'im-remote-control: send-audio route')
 
   if (gatewayEnabled() && mode === 'gateway') {
     // Gateway mode: an external process owns the Feishu connection and answers

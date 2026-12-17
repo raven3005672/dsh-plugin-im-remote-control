@@ -217,6 +217,20 @@ admitted om_… → session-… (direct)
 - 两个触发点：`admit()`（任意允许的入站消息）和 60s 看门狗（空闲也能自愈）。
 - `npm run verify` 全绿；当前运行实例是重启后的新 mount，token 已恢复；自愈代码在下一次重启/重挂载后生效。
 
+## 2026-12-17 出站音频（send-audio）
+
+- **背景**：用户发语音/音频给机器人收到「目前只支持文本和图片消息」——这是入站限制。为了把测试语音发给用户听，需要出站音频能力。
+- **实现**：
+  - `src/audio.ts`：读取本机音频；Ogg Opus 上传 `file_type=opus` 后发 `msg_type=audio`，其他音频上传 `stream` 后发 `msg_type=file`；文件 ≤30 MB；错误分 400（输入）/502（飞书）。
+  - `POST /im-remote-control/send-audio`（Bearer + chat allowlist + Web 网关 cookie），body `{ chatId, path }`；path 必须绝对路径 + 音频扩展名。
+  - `scripts/send-audio.mjs <chat_id> <audio_path>`（带 cookie/token，与 dispatch 相同鉴权）；npm 包也附带该脚本。
+  - 权限：`im:resource`（上传）+ `im:message`（发送）；应用已有。
+  - 入站音频仍未处理，`admit()` 仍回「目前只支持文本和图片消息」。
+- **验证（2026-12-17）**：
+  - 新模块 + 真实 Lark SDK/真实凭据发送 `/tmp/imrc-tts.opus`，成功后按 message id 回查：`msg_type=audio`、chat 正确、未删除（`om_x100b7d0ef810d488b485a9f2e9ad913`）。
+  - `smoke-audio` 覆盖 Opus→语音、WAV→文件、空/超大/缺失文件、上传/发送失败；rehearsal 覆盖 send-audio 路由注册、401/403/400 校验；`npm run verify` 全绿。
+- **注意**：当前运行的 DSH 进程仍是旧构建，`send-audio` 路由要重启 DSH 后才可用；本次验证直接用新模块发送。
+
 ## 2026-12-17 长回复分片（修复 3500 字符截断）
 
 - **根因**：`MAX_REPLY_CHARS = 3500` 是插件自己设的上限（README 自己就写着飞书文本上限 150 KB），不是飞书限制；`sendToChat` / `replyTo` 在超长时按开头截断并加「…（已截断）」。飞书里那条 3500 字符的 app 消息就是这个路径产生的。

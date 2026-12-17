@@ -2,6 +2,12 @@
 
 版本号遵循 SemVer。每一项只记录对使用者有影响的变化。
 
+## [Unreleased]
+
+### 新增
+
+- 出站音频：`POST /im-remote-control/send-audio` 与 `scripts/send-audio.mjs`；本机 Ogg Opus 以原生语音消息发送，其他音频以文件消息发送（≤30 MB，需 `im:resource` 权限）。入站音频仍不支持。
+
 ## [0.3.1] - 2026-12-17
 
 ### 修复

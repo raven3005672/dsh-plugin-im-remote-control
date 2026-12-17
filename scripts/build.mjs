@@ -56,6 +56,7 @@ const SIDE_ENTRIES = [
   { source: 'src/web-auth.ts', outfile: 'lib/web-auth.js' },
   { source: 'src/chunks.ts', outfile: 'lib/chunks.js' },
   { source: 'src/send.ts', outfile: 'lib/send.js' },
+  { source: 'src/audio.ts', outfile: 'lib/audio.js' },
 ]
 
 for (const entry of SIDE_ENTRIES) {
