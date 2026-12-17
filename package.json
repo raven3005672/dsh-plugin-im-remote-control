@@ -51,7 +51,7 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "build": "node scripts/build.mjs",
-    "smoke": "node scripts/smoke.mjs && node scripts/smoke-approval.mjs && node scripts/smoke-cards.mjs && node scripts/smoke-replies.mjs && node scripts/smoke-images.mjs && node scripts/smoke-web-auth.mjs && node scripts/smoke-client.mjs && node scripts/smoke-chunks.mjs && node scripts/smoke-audio.mjs",
+    "smoke": "node scripts/smoke.mjs && node scripts/smoke-approval.mjs && node scripts/smoke-cards.mjs && node scripts/smoke-replies.mjs && node scripts/smoke-images.mjs && node scripts/smoke-web-auth.mjs && node scripts/smoke-client.mjs && node scripts/smoke-chunks.mjs && node scripts/smoke-audio.mjs && node scripts/smoke-asr.mjs",
     "verify": "npm run typecheck && npm run build && npm run smoke",
     "prepack": "npm run build",
     "rehearsal": "node scripts/rehearsal.mjs",
@@ -63,7 +63,8 @@
     "smoke-client": "node scripts/smoke-client.mjs",
     "smoke-web-auth": "node scripts/smoke-web-auth.mjs",
     "smoke-chunks": "node scripts/smoke-chunks.mjs",
-    "smoke-audio": "node scripts/smoke-audio.mjs"
+    "smoke-audio": "node scripts/smoke-audio.mjs",
+    "smoke-asr": "node scripts/smoke-asr.mjs"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.5",

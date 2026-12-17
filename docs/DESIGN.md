@@ -76,6 +76,7 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 | [`src/chunks.ts`](../src/chunks.ts) | 回帖分片：自然边界、代理对安全、字符/JSON 字节预算 |
 | [`src/send.ts`](../src/send.ts) | 按分片顺序发送飞书文本消息，返回所有消息 id |
 | [`src/audio.ts`](../src/audio.ts) | 上传本机音频：Opus 发语音消息，其他音频发文件消息 |
+| [`src/asr.ts`](../src/asr.ts) | 入站语音/音频 → DeepSeek ASR（长音频用 ffmpeg 切分） |
 | [`src/inbound.ts`](../src/inbound.ts) | 入站内容解析：`text` / `image` / `post` |
 | [`src/images.ts`](../src/images.ts) | 图片签名嗅探 + 单张/单条上限 |
 | [`src/web-auth.ts`](../src/web-auth.ts) | 脚本用的 Web 网关 cookie 签发（读 credentials 的 browser-session secret） |
@@ -118,12 +119,13 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 1. **chat allowlist**：`allowedChats` 非空时必须在里面。
 2. **发送者 allowlist**：`allowedOpenIds` 非空时必须在里面；两个 allowlist 都为空时插件根本不连飞书。
 3. **图片**：`parseInbound()` 取出 `imageKeys`，逐个 `downloadImage()`；失败/超限/格式不支持写进 notes。
-4. 空文本且没有可用图片 → 回 notes（若有）或「目前只支持文本和图片消息」。
-5. `/whoami` → 回 open_id。
-6. `/approve` / `/deny` → `answerApproval()`。
-7. `/answer` → `answerQuestion()`。
-8. **引用回复**：`parent_id ?? root_id` 命中 `QuotedRoutes` → 投给源会话（带原 label）。
-9. 否则 → 中控会话。
+4. **语音/音频**：`parseInbound()` 取出 `audio`，`downloadAudio()` 后用 DeepSeek ASR 转写；失败/缺 Key 回具体原因，转写文本成为该消息的文本并附「自动转写」备注。
+5. 空文本且没有可用图片/语音 → 回 notes（若有）或「目前只支持文本、图片和语音/音频消息」。
+6. `/whoami` → 回 open_id（语音转写不执行命令）。
+7. `/approve` / `/deny` → `answerApproval()`。
+8. `/answer` → `answerQuestion()`。
+9. **引用回复**：`parent_id ?? root_id` 命中 `QuotedRoutes` → 投给源会话（带原 label）。
+10. 否则 → 中控会话。
 
 ### 4.3 `promptSession()`
 
@@ -134,14 +136,16 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 
 ### 4.4 图片输入
 
-`parseInbound()`（[`src/inbound.ts`](../src/inbound.ts)）把消息类型解析成 `{ text, imageKeys }`。注意事件里的字段是 `message.message_type`，消息 API 才叫 `msg_type`：
+`parseInbound()`（[`src/inbound.ts`](../src/inbound.ts)）把消息类型解析成 `{ text, imageKeys, audio? }`。注意事件里的字段是 `message.message_type`，消息 API 才叫 `msg_type`：
 
 | 类型 | 处理 |
 |---|---|
 | `text` | `content.text` |
 | `image` | `content.image_key` → 一个图片 key |
 | `post`（富文本） | 裸 body 或 `zh_cn`/`en_us` 包装：标题 + 各段文本拼成 text；`tag: 'img'` 收集 image key |
-| 其他（file/audio/media/sticker…） | text 与 image 都为空 → 「目前只支持文本和图片消息」 |
+| `audio` | `file_key` + `duration` → `audio` 语音（`source: 'audio'`） |
+| `file`（音频扩展名） | `file_key` + `file_name` → `audio`（`source: 'file'`） |
+| 其他（file 非音频/media/sticker…） | text 与 image 都为空 → 「目前只支持文本、图片和语音/音频消息」 |
 
 `admit()` 对每个 key 调 `downloadImage()`：
 
@@ -152,6 +156,16 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 5. 同时把图片落盘到 `$DSH_HOME/im-remote-control-inbox/`（0700/0600，7 天清理），并把路径写进中控的 prompt 备注；中控转发给执行会话时用 `dispatch.mjs --image <path>`。
 
 边界：单条最多 4 张（`MAX_IMAGES_PER_MESSAGE`），多出的在文本里留一条「超出上限」说明；单张失败/格式不支持也留说明，不静默丢图。模型不支持图片时宿主拒绝，插件回「当前会话模型不支持图片输入，请换用支持视觉的模型后重发」。
+
+### 4.5 语音/音频识别（入站）
+
+- `audio` 或音频扩展名的 `file` 走 `downloadAudio()`：消息资源接口 `type=file`，流式读取上限 30 MB，写入 0600 临时目录。
+- `transcribeAudioFile()` 调用 DeepSeek ASR `POST /v1/tools/asr`；Ogg Opus/WAV 且事件时长 ≤120 秒、≤8 MiB 时直接上传；其他情况用 `ffmpeg` 转 16 kHz 单声道 WAV 并按 110 秒分片，顺序调用后拼接文本。
+- Key 优先取 `DEEPSEEK_API_KEY`，否则取 `$DSH_HOME/.credentials.yaml` 的 `refs.DEEPSEEK_API_KEY`；不写日志。音频会发给 DeepSeek，按量计费（当前约 ¥0.39/小时，5 折）；临时音频在 finally 中删除。
+- 转写文本作为普通文本进入 prompt，附来源/时长备注；转写失败或缺少 Key 时回帖明确原因，不静默丢消息。
+- 语音转写出的文本不执行 `/whoami`、`/approve` 等命令。
+- 群聊规则仍要求 @，语音无法 @；当前群语音不处理（私聊支持）。
+- 原音频不进入模型；如需要发送，使用出站音频路由。
 
 ## 5. 回合结果
 
@@ -295,7 +309,7 @@ forward(chatId, label, request, next)
 - `Ogg Opus`（`OggS` + `OpusHead`）→ 上传 `file_type=opus`，发送 `msg_type=audio`（原生语音）；其他音频 → 上传 `stream`，发送 `msg_type=file`。
 - 需要应用权限 `im:resource`（上传）与 `im:message`（发送）。失败返回 400（输入）或 502（飞书 API）。
 - 脚本 `scripts/send-audio.mjs <chat_id> <audio_path>` 复用 `dispatch.mjs` 的 token/cookie 鉴权。
-- 仅出站；入站 `audio` 仍由 `admit()` 拒绝（回「目前只支持文本和图片消息」）。
+- 仅出站；入站 `audio`/音频文件由 §4.5 处理。
 
 ## 10. 配置与设置页
 
@@ -315,6 +329,7 @@ forward(chatId, label, request, next)
 - **allowlist fail-closed**：类型写错直接报错；空 allowlist 不连飞书。
 - **chat 归属**：审批/提问 id 只能被对应 chat 结算；卡片点击同时校验 operator 和 chat。
 - **路由鉴权**：Web 网关的 browser-session cookie 覆盖所有 HTTP 路由（包括插件路由）；插件再要求 dispatch/send-audio 的 Bearer（send-audio 另有 chat allowlist）、`/check` 的自定义头。`/status` 只返回布尔和末四位。默认只监听回环。
+- **语音外发**：入站语音/音频会发给 DeepSeek ASR；需要 `DEEPSEEK_API_KEY`，音频/转写文本不写日志，临时音频用后删除。
 - **密钥**：`role('secret')` 只写不回显；Host 之外只出现「已配置（****末四位）」。
 - **日志**：不记录消息正文，只记录长度、id 前缀、结果。
 
@@ -330,6 +345,7 @@ forward(chatId, label, request, next)
 | 图片（入站） | 单张 10 MB、单条 4 张 | PNG/JPEG/GIF/WebP；超限/失败在文本里说明 |
 | 图片（dispatch） | 单张 10 MB、总量 16 MB、最多 4 张 | base64；目标模型必须支持 image |
 | 音频（出站） | 单文件 ≤30 MB | Ogg Opus → 原生语音；其他音频 → 文件消息；需 `im:resource` |
+| 音频（入站） | ≤30 MB；ASR 单请求 ≤120s/≤8MiB | Ogg Opus/WAV 直接；其他/超长用 ffmpeg 转 WAV 分片（≤110s）；需 DeepSeek key |
 | dispatch 回执抑制 | 120s | 只作用于中控会话的非 quoted/dispatched 回合 |
 | 探测超时 | 10s | token / bot / 会话列表三次调用 |
 | 卡片按钮有效期 | 审批 120s / 提问 300s | 卡片 note 标注 |
@@ -353,7 +369,7 @@ forward(chatId, label, request, next)
 ```sh
 npm run typecheck
 npm run build
-npm run smoke          # 全部 smoke（配置解析 + 审批 + 卡片 + 引用 + 图片 + 长回复分片 + 音频发送 + 客户端）
+npm run smoke          # 全部 smoke（配置解析 + 审批 + 卡片 + 引用 + 图片 + 长回复分片 + 音频发送 + ASR + 客户端）
 npm run smoke-approval # 审批竞速 / 超时 / abort / 陌生 chat / 卡片结算
 npm run smoke-cards    # 卡片形状 / 按钮值 / 提问聚合 / 超时 / 路由动作
 npm run smoke-replies  # 引用路由表 + 回执抑制规则
@@ -361,6 +377,7 @@ npm run smoke-images   # 入站解析（text/image/post）+ 图片格式嗅探
 npm run smoke-web-auth # browser-session secret 解析 + cookie 签发格式
 npm run smoke-chunks   # 长回复分片（自然边界/代理对/字节上限）+ 顺序发送 + reply 分支
 npm run smoke-audio    # 出站音频（Opus→语音/其他→文件/上限/失败路径）
+npm run smoke-asr      # DeepSeek ASR 请求/响应/Key 解析/错误映射（无网络）
 npm run smoke-client   # 设置页渲染
 npm run verify         # 以上全部
 npm run rehearsal      # 真实 mount：token 0600、401/403/413/202、卸载清理
@@ -372,7 +389,7 @@ npm run rehearsal      # 真实 mount：token 0600、401/403/413/202、卸载清
 
 - gateway 冷启动 / 外部网关（`src/gateway/` PARKED）。
 - 微信接入（注释保留；需要企业微信应用或微信客服 + 公网回调）。
-- 文件（非图片）/ 语音；图片已支持，但仅 PNG/JPEG/GIF/WebP ≤10 MB。
+- 文件（非图片、非音频）；图片已支持，但仅 PNG/JPEG/GIF/WebP ≤10 MB；语音/音频入站已支持（需 DeepSeek key）。
 - 限频重试与消息分片。
 - 多实例 / 一个实例多中控会话。
 - 会话路由目录（按 chat 自动选目标会话）。

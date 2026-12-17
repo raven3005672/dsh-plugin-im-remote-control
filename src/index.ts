@@ -22,16 +22,17 @@
  *
  * @module dsh-plugin-im-remote-control
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { IncomingMessage } from 'node:http'
 import * as Lark from '@larksuiteoapi/node-sdk'
 import z from '@deepseek-ai/schemastery'
 import { ApprovalRegistry, parseApprovalCommand } from './approval.ts'
 import type { ApprovalCommand, ApprovalNotice } from './approval.ts'
-import { AudioSendError, isAudioFileName, sendFeishuAudio } from './audio.ts'
+import { AudioSendError, isAudioFileName, isOggOpus, sendFeishuAudio } from './audio.ts'
+import { transcribeAudioFile } from './asr.ts'
 import {
   approvalCard,
   approvalResolvedCard,
@@ -52,6 +53,7 @@ import type {
   SessionLike,
 } from './types.ts'
 import { parseInbound } from './inbound.ts'
+import type { InboundAudio } from './inbound.ts'
 import { decodeDispatchImages, MAX_IMAGE_BYTES, MAX_IMAGES_PER_MESSAGE, sniffImageMediaType } from './images.ts'
 
 
@@ -177,6 +179,9 @@ const INBOX_DIR = join(DSH_HOME, 'im-remote-control-inbox')
 /** Inbound images older than this are pruned when a new one lands. */
 const INBOX_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000
 
+/** Largest inbound audio resource the plugin downloads for ASR. */
+const MAX_INBOUND_AUDIO_BYTES = 30 * 1024 * 1024
+
 /** Whether the log directory has been prepared for this process. */
 let logDirReady = false
 
@@ -188,6 +193,8 @@ interface InboundMessage {
   readonly text: string
   /** Image keys carried by the message, in message order. */
   readonly imageKeys?: readonly string[]
+  /** Voice/audio attached to the message, when present. */
+  readonly audio?: InboundAudio
   /** Message this one quotes or replies to, when Feishu supplies one. */
   readonly parentId?: string
   /** Thread root of a reply, used when no parent id is available. */
@@ -930,11 +937,57 @@ function mount(ctx: HostContext, config: RawConfig): void {
   }
 
   /**
+   * Download one voice/audio resource for local transcription.
+   * @param messageId - message that carries the audio.
+   * @param fileKey - Feishu audio file key.
+   * @returns audio bytes; throws on download/size failure.
+   */
+  async function downloadAudio(messageId: string, fileKey: string): Promise<Buffer> {
+    try {
+      const response = await feishu.im.messageResource.get({
+        path: { message_id: messageId, file_key: fileKey },
+        params: { type: 'file' },
+      })
+      const stream = response.getReadableStream()
+      const chunks: Buffer[] = []
+      let total = 0
+      for await (const chunk of stream) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+        total += buffer.length
+        if (total > MAX_INBOUND_AUDIO_BYTES) {
+          stream.destroy()
+          throw new Error(`超过 ${String(MAX_INBOUND_AUDIO_BYTES)} 字节`)
+        }
+        chunks.push(buffer)
+      }
+      if (total === 0) throw new Error('音频为空')
+      return Buffer.concat(chunks)
+    } catch (error) {
+      throw new Error(`音频下载失败：${String(error)}`)
+    }
+  }
+
+  /**
+   * Give a downloaded audio buffer an extension ffmpeg can use.
+   * @param bytes - audio bytes.
+   * @returns `.ogg`, `.wav` or `.audio`.
+   */
+  function audioFileExtension(bytes: Buffer): string {
+    if (isOggOpus(bytes)) return '.ogg'
+    if (bytes.length >= 12
+      && bytes.toString('ascii', 0, 4) === 'RIFF'
+      && bytes.toString('ascii', 8, 12) === 'WAVE') {
+      return '.wav'
+    }
+    return '.audio'
+  }
+
+  /**
    * Admit one message as a Session prompt and acknowledge it.
    * @param message - inbound message in either transport.
    */
   async function admit(message: InboundMessage): Promise<void> {
-    const { messageId, chatId, openId, text, parentId, rootId } = message
+    const { messageId, chatId, openId, text, audio, parentId, rootId } = message
     if (allowedChats.size > 0 && !allowedChats.has(chatId)) {
       logLine('info', `ignored chat ${chatId} (not in allowedChats)`)
       return
@@ -946,7 +999,7 @@ function mount(ctx: HostContext, config: RawConfig): void {
     // An allowed message proves the plugin is alive: restore a deleted token
     // before the reply so the controller can dispatch again.
     ensureToken()
-    const trimmed = text.trim()
+    let effectiveText = text
     const images: PromptImagePart[] = []
     const notes: string[] = []
     const keys = message.imageKeys ?? []
@@ -971,25 +1024,58 @@ function mount(ctx: HostContext, config: RawConfig): void {
         notes.push(`（图片已保存：${paths.join('、')}；转发给执行会话可用 scripts/dispatch.mjs --image <path>）`)
       }
     }
+    const fromAudio = audio !== undefined
+    if (audio !== undefined) {
+      let tempDir: string | undefined
+      try {
+        const bytes = await downloadAudio(messageId, audio.fileKey)
+        tempDir = mkdtempSync(join(tmpdir(), 'imrc-voice-'))
+        const audioPath = join(tempDir, `input${audioFileExtension(bytes)}`)
+        writeFileSync(audioPath, bytes, { mode: 0o600 })
+        chmodSync(audioPath, 0o600)
+        const result = await transcribeAudioFile(audioPath, audio.durationMs === undefined ? {} : { durationMs: audio.durationMs })
+        const transcript = result.text.trim()
+        if (transcript === '') {
+          await replyTo(messageId, chatId, '语音里没有识别到文字，请重发或改发文字。')
+          return
+        }
+        effectiveText = effectiveText.trim() === '' ? transcript : `${effectiveText.trim()}\n${transcript}`
+        const durationMs = audio.durationMs ?? result.durationMs
+        const durationText = durationMs > 0 ? `，约 ${(durationMs / 1000).toFixed(1)} 秒` : ''
+        notes.push(audio.source === 'audio'
+          ? `（飞书语音${durationText}，自动转写：DeepSeek ASR）`
+          : `（飞书音频文件${audio.fileName === undefined ? '' : ` ${audio.fileName}`}，自动转写：DeepSeek ASR）`)
+        logLine('info', `audio ${messageId} (${audio.source}) transcribed ${String(transcript.length)} chars`)
+      } catch (error) {
+        logLine('warn', `audio ${messageId} transcription failed: ${String(error)}`)
+        await replyTo(messageId, chatId, `语音识别失败：${String(error).slice(0, 160)}`)
+        return
+      } finally {
+        if (tempDir !== undefined) rmSync(tempDir, { recursive: true, force: true })
+      }
+    }
+    const trimmed = effectiveText.trim()
     if (trimmed === '' && images.length === 0) {
-      await replyTo(messageId, chatId, notes.length > 0 ? notes.join('\n') : '目前只支持文本和图片消息')
+      await replyTo(messageId, chatId, notes.length > 0 ? notes.join('\n') : '目前只支持文本、图片和语音/音频消息')
       return
     }
-    if (trimmed === '/whoami') {
+    if (!fromAudio && trimmed === '/whoami') {
       await replyTo(messageId, chatId, openId ?? 'unknown')
       logLine('info', `whoami: ${openId ?? 'unknown'} in ${chatId}`)
       return
     }
-    const command = parseApprovalCommand(text)
-    if (command !== undefined) {
-      await answerApproval(message, command)
-      return
-    }
+    if (!fromAudio) {
+      const command = parseApprovalCommand(effectiveText)
+      if (command !== undefined) {
+        await answerApproval(message, command)
+        return
+      }
 
-    const answerCommand = parseAnswerCommand(text)
-    if (answerCommand !== undefined) {
-      await answerQuestion(message, answerCommand)
-      return
+      const answerCommand = parseAnswerCommand(effectiveText)
+      if (answerCommand !== undefined) {
+        await answerQuestion(message, answerCommand)
+        return
+      }
     }
 
     const promptText = [trimmed === '' ? '（发送了图片）' : trimmed, ...notes].join('\n')
@@ -1452,6 +1538,7 @@ function mount(ctx: HostContext, config: RawConfig): void {
           chatId: message.chat_id,
           text,
           ...(parsed.imageKeys.length === 0 ? {} : { imageKeys: parsed.imageKeys }),
+          ...(parsed.audio === undefined ? {} : { audio: parsed.audio }),
           ...(senderOpenId === 'unknown' ? {} : { openId: senderOpenId }),
           ...(message.parent_id === undefined ? {} : { parentId: message.parent_id }),
           ...(message.root_id === undefined ? {} : { rootId: message.root_id }),

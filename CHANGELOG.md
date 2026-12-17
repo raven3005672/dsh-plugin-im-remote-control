@@ -6,7 +6,9 @@
 
 ### 新增
 
-- 出站音频：`POST /im-remote-control/send-audio` 与 `scripts/send-audio.mjs`；本机 Ogg Opus 以原生语音消息发送，其他音频以文件消息发送（≤30 MB，需 `im:resource` 权限）。入站音频仍不支持。
+- 出站音频：`POST /im-remote-control/send-audio` 与 `scripts/send-audio.mjs`；本机 Ogg Opus 以原生语音消息发送，其他音频以文件消息发送（≤30 MB，需 `im:resource` 权限）。
+- 入站语音/音频识别：飞书 `audio` 或音频 `file` 下载后经 DeepSeek ASR 转写为文本进入会话；Ogg Opus/WAV ≤120 秒直接调用，超长/其他格式用 ffmpeg 转 16k WAV 分片；失败时回帖说明。需要 `DEEPSEEK_API_KEY`，音频发给 DeepSeek（按量计费）。
+- 不支持的消息类型兜底文案改为「目前只支持文本、图片和语音/音频消息」；语音转写不执行 `/whoami`、`/approve` 等命令。
 
 ## [0.3.1] - 2026-12-17
 

@@ -21,12 +21,13 @@
 | 审批转发 | `ask` 档会话的审批以**卡片**发到飞书，点按钮或回 `/approve` / `/deny` 决定，与桌面弹窗竞速 |
 | 卡片提问 | `ask_user_question`（选方案、计划确认）以**卡片**发到飞书，选项即按钮；多选/自定义用 `/answer` |
 | 图片输入 | 飞书图片/富文本图片下载后作为 `image` part 投给模型（PNG/JPEG/GIF/WebP，单张 ≤10 MB，单条最多 4 张） |
-| 音频发送（出站） | 本机音频上传后发到飞书：Opus 为原生语音消息，其他音频为文件消息（≤30 MB）；入站音频仍不支持 |
+| 语音/音频（入站） | 飞书语音/音频下载后经 DeepSeek ASR 转写为文本进入会话；失败时说明原因 |
+| 音频发送（出站） | 本机音频上传后发到飞书：Opus 为原生语音消息，其他音频为文件消息（≤30 MB） |
 | 引用回复路由 | 引用机器人某条结果回复时，消息回到**产生该结果的会话**，而不是中控 |
 | 设置页 | 中控会话、允许用户、飞书凭据（只写 + 掩码状态 + 清除）、渠道开关、配置探测（设置 → 远程控制） |
 | `/whoami` | 返回发送者 open_id，用于配置 allowlist |
 
-未交付：文件（非图片）、语音/音频、微信、gateway 冷启动、超限重试、多实例。
+未交付：文件（非图片/语音）、群聊语音、微信、gateway 冷启动、超限重试、多实例。
 
 ## 工作方式
 
@@ -213,6 +214,16 @@ token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（06
 
 `/check` 只发三个只读请求（换 token、机器人信息、会话列表），不改状态，所以没有加 token；它有 10 秒超时。`/status` 只回答「哪些字段已配置」和一个末四位掩码，任何请求都拿不到密钥明文。
 
+### 语音/音频识别（入站）
+
+飞书语音（`audio`）和音频文件（`file`，扩展名需为 `.opus/.ogg/.wav/.mp3/.m4a/.aac/.flac/.amr/.aiff/.aif/.caf/.webm`）会被下载后经 **DeepSeek ASR** 转写，转写文本进入会话；原音频不会进入模型。转写文本后会附一条来源备注（如「飞书语音，约 6.9 秒，自动转写」）。
+
+- ASR 需要 `DEEPSEEK_API_KEY`：优先读环境变量，其次读 `$DSH_HOME/.credentials.yaml` 里的 `refs.DEEPSEEK_API_KEY`。没有 Key 时会回复「语音识别失败：未配置 DeepSeek ASR…」。
+- 计费：DeepSeek ASR 按音频时长计费，当前 5 折价约 ¥0.39/小时（刊例 ¥0.78/小时）；音频会发送给 DeepSeek。日志不记录转写文本。
+- 时长/格式：Ogg Opus 或 16-bit PCM WAV 且 ≤120 秒时直接调用；超过 120 秒或其它格式会用 `ffmpeg` 转成 16 kHz 单声道 WAV 并切成 ≤110 秒的分片（需要本机有 `ffmpeg`）。下载上限 30 MB。
+- 普通命令（`/whoami`、`/approve` 等）不会从语音转写里执行；语音只作为对话输入。
+- 群聊语音暂不处理（群聊规则要求 @ 机器人，而语音无法 @）；私聊支持。不支持的消息类型会回「目前只支持文本、图片和语音/音频消息」。
+
 ### 发送本机音频
 
 出站能力，需要应用权限 `im:resource`（上传）和 `im:message`（发送）。body：
@@ -227,13 +238,14 @@ token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（06
 node scripts/send-audio.mjs <chat_id> <audio_path>
 ```
 
-npm 安装后脚本位于 `node_modules/dsh-plugin-im-remote-control/scripts/send-audio.mjs`。脚本和 `dispatch.mjs` 一样带网关 cookie + Bearer token；需要插件重启加载新构建后路由才存在。**入站音频仍不支持**（给机器人发语音仍会收到「目前只支持文本和图片消息」）。
+npm 安装后脚本位于 `node_modules/dsh-plugin-im-remote-control/scripts/send-audio.mjs`。脚本和 `dispatch.mjs` 一样带网关 cookie + Bearer token；需要插件重启加载新构建后路由才存在。入站语音/音频识别见上一节。
 
 ## 安全模型
 
 - **飞书账号就是执行权**：allowlist 里的账号（或群里被 allowlist 允许的成员）能让 agent 执行 shell、读写文件。请给飞书账号开二次验证，并保持 allowlist 尽量小。
 - **同一系统用户下的进程互相信任**：token、配置、会话日志都是 0600，能读它们的进程本来就能修改插件或配置；token 挡的是其他用户和随手脚本。
 - **模型服务能看到消息内容和工具结果**：这些内容在对话上下文里，和桌面使用没有区别。
+- **语音会发给 DeepSeek ASR**：入站语音/音频会下载到本机临时目录并发给 DeepSeek；需要 `DEEPSEEK_API_KEY`，按量计费；临时音频用后即删，日志不记录转写文本。
 - **审批档决定有没有刹车**：从飞书驱动的会话建议用 `workspace-write` + `ask`；`danger-full-access` + `never` 等于让远程消息直接执行任何操作。
 
 已实现的防护：allowlist fail-closed、dispatch Bearer token + chat allowlist、App Secret 只写且最多回末四位掩码、审批 120 秒超时拒绝（fail-closed）、跨 chat 不能批准别人的审批、日志不记录消息正文。
@@ -245,7 +257,7 @@ DSH 的 GUI 认证（回环绑定、每进程随机启动 token、签名 browser
 ## 限制与已知问题
 
 - **图片**：支持图片消息和富文本里的图片，按字节识别 PNG/JPEG/GIF/WebP；单张上限 10 MB、单条最多 4 张。下载失败/格式不支持/超限时会在文本里留一条说明，不会静默丢图。**模型必须支持图片输入**（`inputModalities` 含 `image`），否则宿主会拒绝并回「当前会话模型不支持图片输入」。
-- **文件**（非图片）不会转发；**入站音频仍不支持**：给机器人发语音/音频会收到「目前只支持文本和图片消息」。出站音频见上文「发送本机音频」。
+- **文件**（非图片、非音频）不会转发；**语音/音频消息已支持**（见上文「语音/音频识别（入站）」）。群聊语音仍受 @ 规则限制；不支持的类型会收到「目前只支持文本、图片和语音/音频消息」。
 - **回帖只发最后一步**的 assistant 文本，过程叙述不发。**长回复不截断**：单条超过 8000 字符（且 `{"text":…}` 内容 JSON 超过 64 KB）时，按空行、换行、句号等自然边界自动分成多条飞书文本消息，按顺序连续发送；所有分片的消息 id 都会记入引用路由，引用任意一条仍能回到原会话。分片是独立消息，跨分片的 Markdown 代码块/表格会分开显示。飞书文本消息请求体上限是 150 KB（卡片/富文本 30 KB），分片远低于这两个上限。
 - 回合以 `error` / `aborted` / `blocked` 等原因结束且没有文本时，会回一句「回合出错/被中止」，而不是静默。
 - **一个实例只驱动一个 `sessionId`**；一个飞书应用只能有一条长连接（不要再同时跑外部 bridge）。
@@ -301,13 +313,13 @@ DSH 的 GUI 认证（回环绑定、每进程随机启动 token、签名 browser
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm run build       # lib/index.js + lib/client.js + lib/approval.js + lib/cards.js + lib/questions.js + lib/replies.js + lib/inbound.js + lib/images.js + lib/web-auth.js + lib/chunks.js + lib/send.js + lib/audio.js + lib/platform.mjs
-npm run smoke       # 配置解析 + 审批 + 卡片 + 提问聚合 + 引用路由 + 入站/图片识别 + web 鉴权 + 长回复分片 + 音频发送 + 客户端渲染
+npm run build       # lib/index.js + lib/client.js + lib/approval.js + lib/cards.js + lib/questions.js + lib/replies.js + lib/inbound.js + lib/images.js + lib/web-auth.js + lib/chunks.js + lib/send.js + lib/audio.js + lib/asr.js + lib/platform.mjs
+npm run smoke       # 配置解析 + 审批 + 卡片 + 提问聚合 + 引用路由 + 入站/图片识别 + web 鉴权 + 长回复分片 + 音频发送 + 语音识别 + 客户端渲染
 npm run rehearsal   # 真实 mount 演练：假凭据 + 临时路径，验证 token/路由/鉴权/卸载（会连一次飞书）
 npm run verify      # typecheck + build + smoke
 ```
 
-产物：`lib/index.js`（Host）、`lib/client.js`（设置页）、`lib/approval.js`、`lib/cards.js`、`lib/questions.js`、`lib/replies.js`、`lib/inbound.js`、`lib/images.js`、`lib/web-auth.js`、`lib/chunks.js`、`lib/send.js`、`lib/audio.js`（状态机与纯函数，独立产物供测试）、`lib/platform.mjs`（脚本用的平台适配）；`icon.png` 是插件列表图标（256×256 PNG，宿主限制 ≤256 KiB）。`src/gateway/` 是暂停的网关源码，不构建、不随包发布。
+产物：`lib/index.js`（Host）、`lib/client.js`（设置页）、`lib/approval.js`、`lib/cards.js`、`lib/questions.js`、`lib/replies.js`、`lib/inbound.js`、`lib/images.js`、`lib/web-auth.js`、`lib/chunks.js`、`lib/send.js`、`lib/audio.js`、`lib/asr.js`（状态机与纯函数，独立产物供测试）、`lib/platform.mjs`（脚本用的平台适配）；`icon.png` 是插件列表图标（256×256 PNG，宿主限制 ≤256 KiB）。`src/gateway/` 是暂停的网关源码，不构建、不随包发布。
 
 目录：
 
@@ -317,12 +329,13 @@ src/approval.ts       审批状态机（短 id、超时、abort、竞速、撤�
 src/questions.ts      提问状态机（竞速、多题聚合、超时撤卡、/answer）
 src/cards.ts          审批/提问卡片构造 + 按钮值解析
 src/replies.ts        引用回复路由表 + 中控回执抑制规则
-src/inbound.ts        入站内容解析（text / image / post）
+src/inbound.ts        入站内容解析（text / image / post / audio / 音频 file）
 src/images.ts         图片格式嗅探 + 大小/数量上限
 src/web-auth.ts       DSH Web 网关 cookie 签发（脚本调用本地路由用）
 src/chunks.ts         回帖分片（自然边界、代理对安全、字节上限）
 src/send.ts           按分片顺序调用飞书文本消息 API
 src/audio.ts          本机音频上传 + 原生语音/文件消息发送
+src/asr.ts            入站语音/音频 → DeepSeek ASR 转写
 src/types.ts          手写的窄契约（只描述本插件用到的宿主接口）
 src/client/           设置页（settings.section）
 src/gateway/          暂停的网关源码（不构建）

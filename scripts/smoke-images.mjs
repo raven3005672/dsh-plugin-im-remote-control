@@ -12,6 +12,15 @@ assert.deepEqual(parseInbound(undefined, JSON.stringify({ text: 'fallback' })), 
 assert.deepEqual(parseInbound('text', 'not json'), { text: '', imageKeys: [] })
 assert.deepEqual(parseInbound('text', JSON.stringify({})), { text: '', imageKeys: [] })
 assert.deepEqual(parseInbound('file', JSON.stringify({ file_key: 'file_1' })), { text: '', imageKeys: [] })
+assert.deepEqual(
+  parseInbound('file', JSON.stringify({ file_key: 'file_2', file_name: 'voice.opus' })),
+  { text: '', imageKeys: [], audio: { fileKey: 'file_2', fileName: 'voice.opus', source: 'file' } },
+)
+assert.deepEqual(
+  parseInbound('audio', JSON.stringify({ file_key: 'voice_1', duration: 1234 })),
+  { text: '', imageKeys: [], audio: { fileKey: 'voice_1', durationMs: 1234, source: 'audio' } },
+)
+assert.deepEqual(parseInbound('audio', JSON.stringify({ duration: 1234 })), { text: '', imageKeys: [] })
 
 // --- one image --------------------------------------------------------------
 assert.deepEqual(parseInbound('image', JSON.stringify({ image_key: 'img_v3_1' })), { text: '', imageKeys: ['img_v3_1'] })

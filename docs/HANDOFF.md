@@ -217,6 +217,20 @@ admitted om_… → session-… (direct)
 - 两个触发点：`admit()`（任意允许的入站消息）和 60s 看门狗（空闲也能自愈）。
 - `npm run verify` 全绿；当前运行实例是重启后的新 mount，token 已恢复；自愈代码在下一次重启/重挂载后生效。
 
+## 2026-12-17 入站语音/音频识别（DeepSeek ASR）
+
+- **谁回复的**：「目前只支持文本和图片消息」来自插件 `admit()`（`src/index.ts`）的兜底：`trimmed === '' && images.length === 0` 时 `replyTo(...)`；不是飞书官方回复。`parseInbound()` 原来只解析 text/image/post，audio 解析为空；现在已支持 audio 和音频 file，兜底文案改为「目前只支持文本、图片和语音/音频消息」。
+- **实现**：
+  - `src/inbound.ts`：`audio` → `{fileKey, durationMs, source:'audio'}`；`file` 且扩展名为音频 → `{fileKey, fileName, source:'file'}`。
+  - `src/index.ts`：`downloadAudio()`（消息资源 `type=file`，≤30MB）→ 临时 0600 文件 → `transcribeAudioFile()`；转写文本作为 `effectiveText` 进入 prompt，附「飞书语音/音频文件，自动转写」备注；失败/缺 Key 回帖，不静默丢；语音转写不执行斜杠命令。
+  - `src/asr.ts`：DeepSeek `POST /v1/tools/asr`；Ogg Opus/WAV 且 ≤120 秒/≤8 MiB 直接调用，否则 `ffmpeg` 转 16k 单声道 WAV 按 110 秒分片顺序调用并拼接；Key 从 `DEEPSEEK_API_KEY` 或 `$DSH_HOME/.credentials.yaml` 的 `refs.DEEPSEEK_API_KEY` 读，不写日志；临时音频用后删除。
+  - 群聊规则仍要求 @，语音无法 @，因此群语音暂不处理（私聊支持）。
+- **验证（2026-12-17）**：
+  - 用新 `transcribeAudioFile()` 处理真实飞书语音消息 `om_x100b7d0e89343884b16dc6e4024e167`（3 秒）→「我尝试发送一条带录音的文字。」（下载+ASR 727ms）。
+  - 合成 TTS：WAV/Ogg 直接路径和 ffmpeg 路径均与参考文本一致（1.1s / 0.83s / 0.95s）；130 秒重复语音走 ffmpeg 分片，返回 279 字、5.5s。
+  - `smoke-asr`（假 fetch，无网络）与 `smoke-images` 覆盖解析/请求/错误/Key。
+  - 事件链路：用临时 harness 把 `WSClient.start` 换成捕获 `EventDispatcher`（不建真实 WS），向插件回放真实音频消息事件；插件完成解析→下载→DeepSeek ASR→`sessionController.prompt`，prompt 为「我尝试发送一条带录音的文字。」+ 语音备注。运行中的 DSH 进程仍是旧构建，需重启后才能在真实私聊里复验。
+
 ## 2026-12-17 出站音频（send-audio）
 
 - **背景**：用户发语音/音频给机器人收到「目前只支持文本和图片消息」——这是入站限制。为了把测试语音发给用户听，需要出站音频能力。
@@ -225,7 +239,7 @@ admitted om_… → session-… (direct)
   - `POST /im-remote-control/send-audio`（Bearer + chat allowlist + Web 网关 cookie），body `{ chatId, path }`；path 必须绝对路径 + 音频扩展名。
   - `scripts/send-audio.mjs <chat_id> <audio_path>`（带 cookie/token，与 dispatch 相同鉴权）；npm 包也附带该脚本。
   - 权限：`im:resource`（上传）+ `im:message`（发送）；应用已有。
-  - 入站音频仍未处理，`admit()` 仍回「目前只支持文本和图片消息」。
+  - 该次任务只做出站；入站语音/音频识别见上一节。
 - **验证（2026-12-17）**：
   - 新模块 + 真实 Lark SDK/真实凭据发送 `/tmp/imrc-tts.opus`，成功后按 message id 回查：`msg_type=audio`、chat 正确、未删除（`om_x100b7d0ef810d488b485a9f2e9ad913`）。
   - `smoke-audio` 覆盖 Opus→语音、WAV→文件、空/超大/缺失文件、上传/发送失败；rehearsal 覆盖 send-audio 路由注册、401/403/400 校验；`npm run verify` 全绿。

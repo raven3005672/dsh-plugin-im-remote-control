@@ -1,12 +1,25 @@
 /**
  * Parse the content of one inbound Feishu message.
  *
- * Feishu delivers text, image and rich-text (`post`) messages in one event. The
- * plugin only forwards text and images; anything else falls through as an empty
- * payload and is reported to the sender.
+ * Feishu delivers text, image, rich-text (`post`) and audio messages in one
+ * event. The plugin forwards text/images and recognizes voice/audio; anything
+ * else falls through as an empty payload and is reported to the sender.
  *
  * @module dsh-plugin-im-remote-control/inbound
  */
+import { isAudioFileName } from './audio.ts'
+
+/** A voice note or audio file the plugin should transcribe. */
+export interface InboundAudio {
+  /** Feishu resource key. */
+  readonly fileKey: string
+  /** Duration from the event, when present. */
+  readonly durationMs?: number
+  /** Original file name for a `file` message. */
+  readonly fileName?: string
+  /** Source message type. */
+  readonly source: 'audio' | 'file'
+}
 
 /** What one message carries that the plugin can forward. */
 export interface InboundPayload {
@@ -14,6 +27,8 @@ export interface InboundPayload {
   readonly text: string
   /** Image keys, in message order; download them with the message resource API. */
   readonly imageKeys: readonly string[]
+  /** Voice/audio resource, when the message carries one. */
+  readonly audio?: InboundAudio
 }
 
 /** One element of a rich-text row. */
@@ -47,6 +62,38 @@ export function parseInbound(msgType: string | undefined, raw: string | undefine
   if (msgType === 'image') {
     const key = (parsed as { image_key?: unknown }).image_key
     return { text: '', imageKeys: typeof key === 'string' && key !== '' ? [key] : [] }
+  }
+
+  if (msgType === 'audio') {
+    const content = parsed as { file_key?: unknown; duration?: unknown }
+    if (typeof content.file_key !== 'string' || content.file_key === '') {
+      return { text: '', imageKeys: [] }
+    }
+    return {
+      text: '',
+      imageKeys: [],
+      audio: {
+        fileKey: content.file_key,
+        ...(typeof content.duration === 'number' && Number.isFinite(content.duration)
+          ? { durationMs: content.duration }
+          : {}),
+        source: 'audio',
+      },
+    }
+  }
+
+  if (msgType === 'file') {
+    const content = parsed as { file_key?: unknown; file_name?: unknown }
+    if (typeof content.file_key !== 'string' || content.file_key === '') {
+      return { text: '', imageKeys: [] }
+    }
+    const fileName = typeof content.file_name === 'string' ? content.file_name : ''
+    if (!isAudioFileName(fileName)) return { text: '', imageKeys: [] }
+    return {
+      text: '',
+      imageKeys: [],
+      audio: { fileKey: content.file_key, ...(fileName !== '' ? { fileName } : {}), source: 'file' },
+    }
   }
 
   if (msgType === 'post') {

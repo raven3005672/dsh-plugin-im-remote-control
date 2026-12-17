@@ -57,6 +57,7 @@ const SIDE_ENTRIES = [
   { source: 'src/chunks.ts', outfile: 'lib/chunks.js' },
   { source: 'src/send.ts', outfile: 'lib/send.js' },
   { source: 'src/audio.ts', outfile: 'lib/audio.js' },
+  { source: 'src/asr.ts', outfile: 'lib/asr.js' },
 ]
 
 for (const entry of SIDE_ENTRIES) {
