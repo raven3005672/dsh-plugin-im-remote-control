@@ -296,3 +296,4 @@ admitted om_… → session-… (direct)
 - **0.2.1**（2026-11-19）：token 丢失自愈（`ensureToken` + 60s watchdog），其余功能与 0.2.0 相同；同样通过 tag → CI → npm（provenance）。
 - **0.3.0**（2026-12-15）：dispatch 图片、inbox 暂存、Web 网关 cookie 支持；npm 包附带 `scripts/dispatch.mjs`、`docs/DESIGN.md`、`src/`、`CHANGELOG.md`；32 个文件 / 444 KB；tag `v0.3.0` → CI（run 49563769188）→ npm（provenance）。
 - **0.3.1**（2026-12-17）：长回复不再按 3500 字符截断，改为按 8000 字符 / 64 KB 分片连续发送，引用路由覆盖所有分片；36 个文件 / 465 KB；tag `v0.3.1` → CI（run 50012663260）→ npm（provenance，`latest = 0.3.1`）。
+- **0.4.0**（2026-12-17）：出站音频（Opus/文件）与入站语音/音频 DeepSeek ASR；npm 包 41 个文件 / 517,622 bytes；tag `v0.4.0` → CI（run 50038819864）→ npm（provenance，`latest = 0.4.0`）。
