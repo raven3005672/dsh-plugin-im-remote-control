@@ -1,10 +1,13 @@
 // Hand one task to another Session and return immediately.
 //
-//   node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] [--image <path> ...]
+//   node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] [--steer] [--image <path> ...]
 //
 // The plugin owns the reply binding, so the executor's turn result is sent to
 // that chat automatically. Callers must NOT wait for it. Each `--image` is read,
 // sniffed, and sent as an image part; the target model must accept images.
+// `--steer` injects the text into the current step when possible; it is
+// text-only and still goes through the plugin so the turn result has a reply
+// binding. Without it, the message is queued as its own next turn.
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -18,6 +21,7 @@ const TOKEN_PATH = process.env.IMRC_TOKEN_PATH
 const argv = process.argv.slice(2)
 const imagePaths = []
 const positional = []
+let steer = false
 for (let index = 0; index < argv.length; index += 1) {
   if (argv[index] === '--image') {
     const path = argv[index + 1]
@@ -27,13 +31,19 @@ for (let index = 0; index < argv.length; index += 1) {
     }
     index += 1
     imagePaths.push(path)
+  } else if (argv[index] === '--steer') {
+    steer = true
   } else {
     positional.push(argv[index])
   }
 }
 const [chatId, sessionId, text, label, messageId] = positional
 if (!chatId || !sessionId || !text) {
-  console.error('usage: node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] [--image <path> ...]')
+  console.error('usage: node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] [--steer] [--image <path> ...]')
+  process.exit(1)
+}
+if (steer && imagePaths.length > 0) {
+  console.error('--steer supports text only (remove --image)')
   process.exit(1)
 }
 const images = imagePaths.map((path) => {
@@ -86,7 +96,10 @@ const response = await fetch(`${base}/im-remote-control/dispatch`, {
     authorization: `Bearer ${token}`,
     cookie,
   },
-  body: JSON.stringify({ chatId, sessionId, text, ...(label ? { label } : {}), ...(messageId ? { messageId } : {}), ...(images.length > 0 ? { images } : {}) }),
+  body: JSON.stringify({
+    chatId, sessionId, text, mode: steer ? 'steer' : 'queue',
+    ...(label ? { label } : {}), ...(messageId ? { messageId } : {}), ...(images.length > 0 ? { images } : {}),
+  }),
 })
 const responseText = await response.text()
 if (response.status === 401) {

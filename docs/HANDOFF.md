@@ -16,7 +16,7 @@ TypeScript，esbuild 产物在 `lib/`。`npm run verify` = typecheck + build + s
 | 收到消息贴表情：空闲 `OK`，忙 `OneSecond`（失败回落 OK） | `react()` | ✅ |
 | 发送者白名单（备注名 + open_id，`allowedUsers`） | `admit()` + 设置页 | ✅ |
 | `/whoami` 只回 open_id | direct 分支 | ✅ |
-| 分发接口：`POST /im-remote-control/dispatch`（Bearer token + chat allowlist） | mount() | ✅ |
+| 分发接口：`POST /im-remote-control/dispatch`（Bearer token + chat allowlist；`mode:'queue'` 或纯文字 `mode:'steer'` / `--steer`） | mount() | ✅ |
 | 执行会话 turn/end → 插件按 requestId 回帖，首行 `【会话名】`，引用原消息 | `turn/end` 分支 | ✅ |
 | 中控零输出（dispatch 成功后吞掉它的回执） | `dispatchAt` 120s 抑制窗口 | ✅ |
 | 审批转发（`ask` 档，**卡片按钮** / 飞书 `/approve` `/deny`） | `src/approval.ts` + `src/cards.ts` + `approval/request` 监听 | ✅ |
@@ -30,12 +30,20 @@ TypeScript，esbuild 产物在 `lib/`。`npm run verify` = typecheck + build + s
 ## 关键设计决定（别推翻）
 
 1. **中控只分发不执行**：它调用 dispatch 后立刻结束回合，禁止 sleep / 读目标日志 / 总结。
-2. **回帖归属在插件**：`requests: requestId → {chatId, messageId, label, dispatched}`；`turns: sessionId → {chatId, requestId, text, ...}`。绑定发生在 `user/message`（不是 `turn/start`）：`mode: 'queue'` 走 `agent.followup()`，排队消息自成一个回合，`rpcId` 只在 `user/message` 上到达；回合之间不重叠，所以按 session 绑定是安全的。
+2. **回帖归属在插件**：`requests: requestId → {chatId, messageId, label, dispatched}`；`turns: sessionId → { requesters: Map<requestId, …>, text }`。绑定发生在 `user/message`（不是 `turn/start`）。`queue` 走 `agent.followup()`，一条消息一个回合；`steer` 可在已有回合的 next-step 被认领，所以 requester 只能追加、不能覆盖。一个回合的最终回答按 chat 去重回帖（同 chat 沿用该 chat 最早 requester 的 label / 引用目标）。只有插件登记过的请求才回帖。
 3. **gateway 模式暂停**：没有持久队列，崩了会丢消息。`lib/gateway.mjs` 不再构建，源码留在 `src/gateway/`。
 4. **设置写入的坑**：行必须由**包的 bundle patch** insert，profile 层只放 override，否则 `settings/reject`（"overridden by a home patch"）。
 5. **客户端改动刷新页面即可**；Host 改动必须重启 DSH。
 6. **审批要 prepend**：`api-remotes` 的浏览器应答器也是 `approval/request` 监听器，而且先注册；不 prepend 就永远轮不到飞书。竞速的另一半是 `next()`：桌面没人点它就一直挂着，正好给飞书机会。
 7. **桌面弹窗靠 `signal` 撤回**：瀑布流没有「撤回别人已经弹出的审批」的接口，网关只把 `request.signal` 当中转事件的生命周期。`ApprovalRegistry.ownLifetime()` 把这个字段换成自己可 abort 的 signal（镜像原 signal），远程一决定就 abort → 网关取消 pending 事件 → 浏览器收到 cancel 帧 → 弹窗和被它占住的输入框一起收回。请求对象被冻结时换不掉，降级成「只能本地关掉」。
+
+## 2026-12-20 steer 插入消息没有回执的修复
+
+- **现象**：controller 用 `api.mjs session/prompt` 以 `mode:'steer'` 插入正在运行的目标会话，返回 `accepted:true`，但飞书没有收到回答。目标会话日志确认 steer 已进入 `agent/inbox/spliced → next-step`，随后成为 `user/message`；有的在已有回合中触发后续回答，有的因上一轮已结束而成为新回合，模型都实际回答了。插件日志没有对应 `sent`。
+- **根因**：只有 `promptSession`（飞书入站）和 `/dispatch` 会在 `requests` 登记请求；裸 `session/prompt` 不走插件。`user/message` 的 `source.rpcId` 找不到 `requests` 条目就不会创建 `turns`，`turn/end` 因没有绑定直接跳过。另一个结构问题：`steer` 并入已有回合时，原 `turns` 状态只有一个请求，会用后来者覆盖前一个 requester。
+- **修复**：`dispatch` body 支持 `mode:'steer'`（默认 `queue`；steer 只接受纯文字，带图 400），`scripts/dispatch.mjs` 增加 `--steer`。steer 照常先登记 `requests`，再调用 `sessionController.prompt(mode:'steer')`；`turns` 改为 `requesters: Map<requestId, …>`，`user/message` 命中时追加而不是覆盖，steer 未赶上 next-step 变成下一轮时登记仍可绑定。`turn/end` 按 chat 去重后每个 chat 回一次最终回答；同 chat 的 label / 引用目标取该 chat 最早的 requester。审批/提问仍转发给该回合最早的 requester。
+- **边界**：直接 `session/prompt` 的 steer 仍不会自动回飞书（无法知道属于哪个 chat）；必须走插件的 `dispatch --steer`。一个回合只产出一条最终回答，steer 消息不会逐条得到独立回复路径。
+- **测试**：新增 `scripts/smoke-steer.mjs`（假 Lark SDK 模块 loader，无网络），覆盖模式校验、steer 独立成回合、steer 并入已有回合并保留多个 chat、同 chat 去重、steer 回退成下一轮、未登记外部 prompt 不回帖。`npm run verify` 全部通过。
 
 ## 刚做完：审批转发（2026-11-05）
 

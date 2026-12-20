@@ -452,13 +452,35 @@ function mount(ctx: HostContext, config: RawConfig): void {
   const feishu = new Lark.Client({ appId, appSecret })
   const seen = new Set<string>()
 
-  /** Request ids this plugin admitted, mapped to the chat that asked. */
-  const requests = new Map<string, { chatId: string; messageId?: string; label?: string; dispatched: boolean; quoted?: boolean; topLevel?: boolean }>()
+  /** One request this plugin admitted, and where its answer should go. */
+  interface RequestEntry { chatId: string; messageId?: string; label?: string; dispatched: boolean; quoted?: boolean; topLevel?: boolean }
+  /** Request ids this plugin admitted, waiting for their user/message claim. */
+  const requests = new Map<string, RequestEntry>()
   /** Chats where a dispatch already produced the visible receipt. */
   const dispatchAt = new Map<string, number>()
-  /** Reply state per Session: only turns this plugin admitted are answered. */
-  interface TurnState { chatId: string; requestId: string; text: string; messageId?: string; label?: string; dispatched: boolean; quoted?: boolean; topLevel?: boolean }
+  /**
+   * Reply state per Session. A turn may claim several requests—most commonly a
+   * queued request plus one or more mid-turn steers—so keep every requester
+   * and send one final answer to each distinct chat.
+   */
+  interface TurnState { requesters: Map<string, RequestEntry>; text: string }
   const turns = new Map<string, TurnState>()
+  /** The first request owns forwarded approvals/questions for this turn. */
+  function primaryRequester(state: TurnState): RequestEntry | undefined {
+    return state.requesters.values().next().value
+  }
+  /**
+   * Distinct reply targets for a turn. Requests in the same chat share one
+   * answer; keep the first request there so its label and reply target stay
+   * stable when a steer is merged into an already-bound turn.
+   */
+  function replyRecipients(state: TurnState): Map<string, RequestEntry> {
+    const recipients = new Map<string, RequestEntry>()
+    for (const requester of state.requesters.values()) {
+      if (!recipients.has(requester.chatId)) recipients.set(requester.chatId, requester)
+    }
+    return recipients
+  }
   /** Result messages a quoted reply can be routed back from, by message id. */
   const quotedRoutes = new QuotedRoutes(24 * 60 * 60 * 1_000, 200)
   /** Long-connection handle in direct mode; undefined when a gateway owns it. */
@@ -1098,8 +1120,9 @@ function mount(ctx: HostContext, config: RawConfig): void {
   // a chance to see it. Both paths race; whichever answers first settles it.
   ctx.effect(() => ctx.on('approval/request', (request, next) => {
     const state = turns.get(request.agent.session.id)
-    if (state === undefined) return next()
-    return approvals.forward(state.chatId, state.label ?? '本会话', request, next)
+    const owner = state === undefined ? undefined : primaryRequester(state)
+    if (owner === undefined) return next()
+    return approvals.forward(owner.chatId, owner.label ?? '本会话', request, next)
   }, { prepend: true }), 'im-remote-control: approval forwarding')
 
   // A reload must not leave a chat-facing ask pending: cancel whatever is open.
@@ -1110,8 +1133,9 @@ function mount(ctx: HostContext, config: RawConfig): void {
   ctx.effect(() => ctx.on('user-questions/request', (request, next) => {
     const sessionId = request.agent?.session.id
     const state = sessionId === undefined ? undefined : turns.get(sessionId)
-    if (state === undefined) return next()
-    return questions.forward(state.chatId, state.label ?? '本会话', request, next)
+    const owner = state === undefined ? undefined : primaryRequester(state)
+    if (owner === undefined) return next()
+    return questions.forward(owner.chatId, owner.label ?? '本会话', request, next)
   }, { prepend: true }), 'im-remote-control: question forwarding')
 
   // A reload must not leave a question card actionable either.
@@ -1121,14 +1145,20 @@ function mount(ctx: HostContext, config: RawConfig): void {
   ctx.effect(() => ctx.on('session/event', (session: SessionLike, event: SessionEventLike) => {
     switch (event.type) {
       case 'user/message': {
-        // Bind here, not on turn/start: `mode: 'queue'` is `agent.followup()`,
-        // so the queued item becomes the sole message of its own turn and this
-        // event (not turn/start) is where its `rpcId` arrives.
+        // Bind here, not on turn/start: this event is where the admitted
+        // message's `rpcId` arrives. A queued item opens its own turn; a
+        // steering item can be claimed inside an already-open turn, so add it
+        // to the existing state instead of replacing the earlier requester.
         const requestId = event.data?.source?.rpcId
         const entry = requestId === undefined ? undefined : requests.get(requestId)
         if (requestId !== undefined && entry !== undefined) {
           requests.delete(requestId)
-          turns.set(session.id, { chatId: entry.chatId, requestId, text: '', ...(entry.label === undefined ? {} : { label: entry.label }), ...(entry.messageId === undefined ? {} : { messageId: entry.messageId }), dispatched: entry.dispatched, ...(entry.quoted === true ? { quoted: true } : {}), ...(entry.topLevel === true ? { topLevel: true } : {}) })
+          let state = turns.get(session.id)
+          if (state === undefined) {
+            state = { requesters: new Map(), text: '' }
+            turns.set(session.id, state)
+          }
+          state.requesters.set(requestId, entry)
           logLine('info', `bound '${session.id}' to ${entry.chatId}`)
         }
         break
@@ -1154,38 +1184,40 @@ function mount(ctx: HostContext, config: RawConfig): void {
         turns.delete(session.id)
         const text = state.text.trim()
         const reason = event.data?.reason?.kind
-        const receipt = suppressesReceipt({
-          dispatched: state.dispatched,
-          quoted: state.quoted === true,
-          isController: session.id === sessionId,
-          dispatchedAt: dispatchAt.get(state.chatId),
-          now: Date.now(),
-          windowMs: 120_000,
-        })
-        if (receipt) {
-          dispatchAt.delete(state.chatId)
-          logLine('info', `suppressed controller receipt in ${state.chatId}`)
-        }
-        // An empty successful turn needs no post; a failed or cancelled one
-        // must say so, otherwise the chat sees a receipt and then silence.
-        const body = text !== ''
-          ? (state.label === undefined ? text : `【${state.label}】\n${text}`)
-          : (reason === undefined || reason === 'completed'
-              ? ''
-              : `【${state.label ?? '本会话'}】${describeTurnEnd(reason)}`)
-        if (replyOnTurnEnd && !receipt && body !== '') {
-          void replyTo(state.topLevel === true ? undefined : state.messageId, state.chatId, body).then((sentIds) => {
-            // A quoted reply to any chunk of this result belongs to the session that produced it.
-            for (const sentId of sentIds) {
-              quotedRoutes.remember(sentId, {
-                sessionId: session.id,
-                chatId: state.chatId,
-                ...(state.label === undefined ? {} : { label: state.label }),
-              })
-            }
-          }).catch((error: unknown) => {
-            logLine('warn', `send failed: ${String(error)}`)
+        for (const [chatId, recipient] of replyRecipients(state)) {
+          const receipt = suppressesReceipt({
+            dispatched: recipient.dispatched,
+            quoted: recipient.quoted === true,
+            isController: session.id === sessionId,
+            dispatchedAt: dispatchAt.get(chatId),
+            now: Date.now(),
+            windowMs: 120_000,
           })
+          if (receipt) {
+            dispatchAt.delete(chatId)
+            logLine('info', `suppressed controller receipt in ${chatId}`)
+          }
+          // An empty successful turn needs no post; a failed or cancelled one
+          // must say so, otherwise the chat sees a receipt and then silence.
+          const body = text !== ''
+            ? (recipient.label === undefined ? text : `【${recipient.label}】\n${text}`)
+            : (reason === undefined || reason === 'completed'
+                ? ''
+                : `【${recipient.label ?? '本会话'}】${describeTurnEnd(reason)}`)
+          if (replyOnTurnEnd && !receipt && body !== '') {
+            void replyTo(recipient.topLevel === true ? undefined : recipient.messageId, chatId, body).then((sentIds) => {
+              // A quoted reply to any chunk of this result belongs to the session that produced it.
+              for (const sentId of sentIds) {
+                quotedRoutes.remember(sentId, {
+                  sessionId: session.id,
+                  chatId,
+                  ...(recipient.label === undefined ? {} : { label: recipient.label }),
+                })
+              }
+            }).catch((error: unknown) => {
+              logLine('warn', `send failed: ${String(error)}`)
+            })
+          }
         }
         break
       }
@@ -1332,7 +1364,7 @@ function mount(ctx: HostContext, config: RawConfig): void {
         res.writeHead(413).end()
         return
       }
-      let body: { chatId?: unknown, sessionId?: unknown, text?: unknown, label?: unknown, messageId?: unknown, images?: unknown } = {}
+      let body: { chatId?: unknown, sessionId?: unknown, text?: unknown, label?: unknown, messageId?: unknown, images?: unknown, mode?: unknown } = {}
       try {
         const parsed: unknown = JSON.parse(raw)
         body = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -1355,9 +1387,18 @@ function mount(ctx: HostContext, config: RawConfig): void {
         res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'chatId is not in allowedChats' }))
         return
       }
+      const deliveryMode = body.mode === undefined ? 'queue' : body.mode
+      if (deliveryMode !== 'queue' && deliveryMode !== 'steer') {
+        res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'mode must be "queue" or "steer"' }))
+        return
+      }
       const decoded = decodeDispatchImages(body.images)
       if ('error' in decoded) {
         res.writeHead(decoded.status, { 'content-type': 'application/json' }).end(JSON.stringify({ error: decoded.error }))
+        return
+      }
+      if (deliveryMode === 'steer' && decoded.images.length > 0) {
+        res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'steer supports text only' }))
         return
       }
       const requestId = `feishu-dispatch-${randomBytes(8).toString('hex')}`
@@ -1367,7 +1408,7 @@ function mount(ctx: HostContext, config: RawConfig): void {
         await ctx.sessionController.prompt({
           requestId,
           sessionId: target,
-          mode: 'queue',
+          mode: deliveryMode,
           content: [{ type: 'text', text }, ...decoded.images],
           clientTimeZone: 'Asia/Shanghai',
         }, new AbortController().signal)
@@ -1379,7 +1420,7 @@ function mount(ctx: HostContext, config: RawConfig): void {
         res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: false, error: String(error) }))
         return
       }
-      logLine('info', `dispatched ${requestId} → ${target} (chat ${chatId}${decoded.images.length > 0 ? `, ${String(decoded.images.length)} image(s)` : ''})`)
+      logLine('info', `dispatched ${requestId} → ${target} (${deliveryMode}, chat ${chatId}${decoded.images.length > 0 ? `, ${String(decoded.images.length)} image(s)` : ''})`)
       res.writeHead(202, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: true, requestId }))
     },
   }), 'im-remote-control: dispatch route')

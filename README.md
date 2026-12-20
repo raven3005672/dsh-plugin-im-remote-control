@@ -17,7 +17,7 @@
 | 消息进会话 | 走 `sessionController.prompt`，模型看到的与桌面输入框一致，不绕过 session log |
 | 回合回帖 | 回合结束把**最后一步**的 assistant 文本发回聊天；`dispatch` 来的任务带 `【会话名】` 首行 |
 | 表情回执 | 收到消息贴 `Get`；会话正忙时贴 `OneSecond` |
-| 分发接口 | 中控会话把任务投给任意会话，可带图片（image part），回复绑定由插件负责（Bearer token + chat allowlist） |
+| 分发接口 | 中控会话把任务投给任意会话（默认 queue，或 `--steer` 纯文字插入当前回合）；queue 可带图片；回复绑定由插件负责（Bearer token + chat allowlist） |
 | 审批转发 | `ask` 档会话的审批以**卡片**发到飞书，点按钮或回 `/approve` / `/deny` 决定，与桌面弹窗竞速 |
 | 卡片提问 | `ask_user_question`（选方案、计划确认）以**卡片**发到飞书，选项即按钮；多选/自定义用 `/answer` |
 | 图片输入 | 飞书图片/富文本图片下载后作为 `image` part 投给模型（PNG/JPEG/GIF/WebP，单张 ≤10 MB，单条最多 4 张） |
@@ -44,9 +44,9 @@ dsh-plugin-im-remote-control（Host）
   └─ ctx.webServer                   → /dispatch（Bearer + 网关 cookie）/ /check / /status
 ```
 
-- `requests: requestId → chat` 记录本次投递属于哪个聊天；`user/message` 事件里带回 `rpcId`，据此绑定 `turns: sessionId → chat`。
-- `mode: 'queue'` 在宿主里是 `agent.followup()`：每条消息自成一个回合，回合之间不重叠，所以按 session 绑定是安全的。
-- 只有插件自己投递过的回合才回帖；桌面里手动发起的回合不受影响。
+- `requests: requestId → chat` 记录本次投递属于哪个聊天；`user/message` 事件里带回 `rpcId`，据此绑定 `turns: sessionId → { requesters, text }`。
+- `mode: 'queue'` 在宿主里是 `agent.followup()`：每条消息自成一个回合。`dispatch` 的 `mode: 'steer'` 可把纯文字插进当前回合的 next-step；同一个回合可能先后登记多个请求（例如 queue + steer）。`turn/end` 按 chat 去重，把同一个最终回答回给每个参与的 chat；同一个 chat 的多个请求沿用该 chat 最早请求的 label 和引用目标。
+- 只有插件登记过请求的回合才回帖；直接调用 `session/prompt`（包括 `mode: 'steer'`）不会建立飞书绑定；桌面里手动发起的回合也不受影响。
 - **引用回复路由**：机器人结果消息会记进 `QuotedRoutes`（24h / 200 条）；引用它回复时，消息回到产生该结果的会话，且结果直接发主聊天。
 - **中控回执抑制**：dispatch 后 120s 内，只剩中控会话自己的回合结果被当作「已派发」回声吞掉；执行会话和引用回复的结果照常发。
 
@@ -206,6 +206,14 @@ agent 调用 `ask_user_question`（选方案、确认计划、补充缺失信息
 node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] --image /path/a.png
 ```
 
+需要插入正在运行的回合时，用 `mode: 'steer'`；它只接受纯文字（带图返回 400），脚本用 `--steer`：
+
+```sh
+node scripts/dispatch.mjs <chat_id> <session_id> "<text>" [label] [message_id] --steer
+```
+
+steer 是 best-effort：赶上下一步边界就并入当前回合，否则成为下一轮；无论哪种，只要请求由插件登记，最终回答仍会回飞书。**不要用裸 `session/prompt` 的 `mode:'steer'` 来找飞书回执**——它绕过插件的 `requests`/`turns` 绑定，`accepted: true` 只表示会话收下了消息，插件不知道应回哪个 chat。`steer` 不接受 `images`。
+
 入站图片会另存到 `$DSH_HOME/im-remote-control-inbox/`，中控的 prompt 里会带路径，转发时直接 `--image` 那个路径。
 
 token 每次挂载随机生成，写到 `$DSH_HOME/im-remote-control.token`（0600，卸载即删）。[scripts/dispatch.mjs](scripts/dispatch.mjs) 会自动读它；手工调用必须自己带上。npm 安装后脚本位于 `node_modules/dsh-plugin-im-remote-control/scripts/dispatch.mjs`，仓库内是 `scripts/dispatch.mjs`。
@@ -314,7 +322,7 @@ DSH 的 GUI 认证（回环绑定、每进程随机启动 token、签名 browser
 ```sh
 npm run typecheck   # tsc --noEmit
 npm run build       # lib/index.js + lib/client.js + lib/approval.js + lib/cards.js + lib/questions.js + lib/replies.js + lib/inbound.js + lib/images.js + lib/web-auth.js + lib/chunks.js + lib/send.js + lib/audio.js + lib/asr.js + lib/platform.mjs
-npm run smoke       # 配置解析 + 审批 + 卡片 + 提问聚合 + 引用路由 + 入站/图片识别 + web 鉴权 + 长回复分片 + 音频发送 + 语音识别 + 客户端渲染
+npm run smoke       # 配置解析 + 审批 + 卡片 + 提问聚合 + 引用路由 + 入站/图片识别 + web 鉴权 + 长回复分片 + 音频发送 + 语音识别 + steer 回执 + 客户端渲染
 npm run rehearsal   # 真实 mount 演练：假凭据 + 临时路径，验证 token/路由/鉴权/卸载（会连一次飞书）
 npm run verify      # typecheck + build + smoke
 ```

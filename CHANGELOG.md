@@ -2,6 +2,12 @@
 
 版本号遵循 SemVer。每一项只记录对使用者有影响的变化。
 
+## [Unreleased]
+
+### 修复
+
+- `dispatch` 支持 `mode: 'steer'`（及 `dispatch.mjs --steer`）的纯文字插入：steer 请求先在 `requests` 登记，被并入运行中回合时累积到 `turns.requesters`；`turn/end` 按 chat 去重，把该回合的最终回答发回每个参与的 chat。修复通过 `session/prompt(mode:'steer')` 发出 `accepted:true` 却因插件未登记请求而没有任何飞书回执的问题。直接调用 `session/prompt` 的 steer 仍然不会建立回执；请使用插件 dispatch 入口。新增 `smoke-steer` 覆盖。
+
 ## [0.4.0] - 2026-12-17
 
 ### 新增

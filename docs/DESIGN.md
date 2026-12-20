@@ -57,8 +57,8 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 
 | 接缝 | 用途 |
 |---|---|
-| `sessionController.prompt({ mode: 'queue' })` | 把消息变成会话里的 user 消息；宿主里是 `agent.followup()`，每条消息自成一个回合 |
-| `session/event` | `user/message`（rpcId 绑定）、`assistant/message`（文本）、`turn/end`（回帖） |
+| `sessionController.prompt({ mode: 'queue' \| 'steer' })` | queue 是 `agent.followup()`（新回合）；steer 是 `agent.steer()`（下一次 step 边界；空闲或窗口关闭时成为下一轮） |
+| `session/event` | `user/message`（rpcId 绑定；一个回合可累积多个 requester）、`assistant/message`（文本）、`turn/end`（按 chat 回帖） |
 | `approval/request` | 审批瀑布流；`prepend` 抢在浏览器应答器之前 |
 | `user-questions/request` | 结构化提问瀑布流；同样 `prepend` |
 | `ctx.webServer.register` | dispatch / check / status / send-audio 四条本地路由 |
@@ -89,7 +89,7 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 | 结构 | 内容 | 生命周期 |
 |---|---|---|
 | `requests` | `requestId → { chatId, messageId?, label?, dispatched, quoted?, topLevel? }` | 从投递到 `user/message` 绑定 |
-| `turns` | `sessionId → { chatId, label?, text, messageId?, quoted?, topLevel?, dispatched }` | 一个回合 |
+| `turns` | `sessionId → { requesters: Map<requestId, { chatId, label?, messageId?, quoted?, topLevel?, dispatched }>, text }` | 一个回合；可合并多个请求（queue + steer）；首个 requester 负责审批/提问转发 |
 | `seen` | 最近 500 条消息 id | LRU |
 | `ApprovalRegistry.pendings` | 审批 id → 待决 + 卡片 message_id | 到结算/超时/卸载 |
 | `QuestionRegistry.pendings` | 提问 id → 问题/答案/卡片 | 到答完/超时/卸载 |
@@ -171,7 +171,7 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 
 ### 5.1 绑定
 
-`user/message` 事件带 `source.rpcId`，据此找到 `requests` 条目并绑定 `turns[sessionId]`。绑定发生在 `user/message` 而不是 `turn/start`：`mode: 'queue'` 是 `followup()`，排队项成为自己回合的唯一消息，`rpcId` 只在 `user/message` 上出现。
+`user/message` 事件带 `source.rpcId`，据此找到 `requests` 条目并绑定到 `turns[sessionId].requesters`。绑定发生在 `user/message` 而不是 `turn/start`：`mode: 'queue'` 是 `followup()`，排队项成为自己回合的唯一消息，`rpcId` 只在 `user/message` 上出现。`mode: 'steer'` 可以在已有回合的 next-step 被认领，所以绑定会把 requester 追加到同一回合，而不是覆盖之前的请求；如果 steer 没赶上 next-step 而成为下一轮，它在 `requests` 里的登记仍会在下一轮的 `user/message` 正常绑定。
 
 ### 5.2 文本收集
 
@@ -186,6 +186,8 @@ dsh-plugin-im-remote-control（Host，运行在 dsh 进程内）
 | 普通飞书消息 | `replyTo(messageId)`：引用用户原消息的线程回复 |
 
 - 空文本 + `completed` 不发；`error` / `aborted` / `blocked` 等且无文本时发一句原因。
+- 一个回合有多个 requester 时，**按 chat 去重**：每个不同的 chat 发一条最终回答，同 chat 只发一次；该 chat 的 label、`messageId`/`topLevel` 取该 chat 最早的 requester，避免并入 steer 后把原有回复目标覆盖。审批/提问转发给该回合最早的 requester。
+- 只有通过插件投递（飞书入站或 `/dispatch`）的请求才会出现在 `requests`；直接调用 `session/prompt` 的 steer 不会被回帖。`mode:'steer'` 的 dispatch 只允许纯文字（带 `images` 返回 400）。
 - **长回复分片**：`sendToChat` / `replyTo` 都经 `sendFeishuText`，超过 8000 字符或内容 JSON 超过 64 KB 时按空行、换行、句号等自然边界（必要时硬切、不拆代理对）分成多条连续发送；不截断、不加标记、不丢字符。每条分片的消息 id 都返回，`turn/end` 将其全部记入 `QuotedRoutes`。分片是独立消息，跨片的 Markdown 排版不保证连续。
 - 飞书文本消息请求体上限 150 KB，卡片/富文本 30 KB；分片预算远低于 150 KB（外层请求还会二次转义 content JSON）。
 
@@ -290,14 +292,15 @@ forward(chatId, label, request, next)
 `POST /im-remote-control/dispatch`
 
 ```json
-{ "chatId": "oc_…", "sessionId": "session-…", "text": "…", "label": "…", "messageId": "om_…" }
+{ "chatId": "oc_…", "sessionId": "session-…", "text": "…", "label": "…", "messageId": "om_…", "mode": "queue" }
 ```
 
 - **鉴权**：Web 网关的 browser-session cookie（authority 绑定；每次现签、1 天有效）+ `Authorization: Bearer <token>`；token 每次挂载随机生成，写 0600 文件，卸载只删自己写入的内容。`scripts/dispatch.mjs` 每次按发现到的 authority 现签 cookie，不落盘。
 - **chat 边界**：`chatId` 必须命中 `allowedChats`（无条件，不因空而放行）。
 - **校验**：body 必须是对象；`text` 非空；超过 64 KiB 返回 413；未知 session 由宿主拒绝。
 - **图片**：body 可选 `images: [{ mediaType?, data, name? }]`（base64）；最多 4 张、单张 ≤10 MB、总量 ≤16 MB。插件按字节嗅探格式，声明的 `mediaType` 必须一致；目标模型不支持图片时返回 400。
-- **行为**：`sessionController.prompt(mode:'queue')`，content 为 `[text, ...images]`，登记 `requests`（`dispatched: true`、label、messageId）；成功 202。
+- **mode**：可省略，默认 `queue`；`queue` 用 `sessionController.prompt(mode:'queue')`，content 为 `[text, ...images]`。`steer` 用 `sessionController.prompt(mode:'steer')` 插进当前回合的 next-step（纯文字，带 `images` 返回 400）；可能因窗口关闭改为下一轮。未知 mode 返回 400。两种模式都会登记 `requests`（`dispatched: true`、label、messageId），由插件负责最终回帖；裸 `session/prompt` 不经过这条路径，不保证回帖。
+- **脚本**：`scripts/dispatch.mjs ... --steer` 会选择 steer；默认 queue。脚本在客户端也拒绝 `--steer` + `--image`。
 - **中控零输出**：dispatch 成功后 120s 内，中控会话的回合结果被抑制（见 §5.4），执行会话的结果正常回帖并带 `【label】`。
 
 ## 9.1 出站音频
@@ -378,6 +381,7 @@ npm run smoke-web-auth # browser-session secret 解析 + cookie 签发格式
 npm run smoke-chunks   # 长回复分片（自然边界/代理对/字节上限）+ 顺序发送 + reply 分支
 npm run smoke-audio    # 出站音频（Opus→语音/其他→文件/上限/失败路径）
 npm run smoke-asr      # DeepSeek ASR 请求/响应/Key 解析/错误映射（无网络）
+npm run smoke-steer    # steer 登记/合并回合/按 chat 回帖/去重/下一轮回退（假 SDK，无网络）
 npm run smoke-client   # 设置页渲染
 npm run verify         # 以上全部
 npm run rehearsal      # 真实 mount：token 0600、401/403/413/202、卸载清理
@@ -395,3 +399,4 @@ npm run rehearsal      # 真实 mount：token 0600、401/403/413/202、卸载清
 - 会话路由目录（按 chat 自动选目标会话）。
 - 引用路由表只在内存，重载即丢。
 - 群聊里被 allowlist 允许的任何成员都能决定同一群的审批/提问；要更严格就只配一个 `allowedUsers`。
+- steer 只支持纯文字并须经插件 `dispatch` 的 `mode:'steer'`；直接 `session/prompt` 的 steer 不会回飞书。一个回合只产出一条最终回答，同 chat 的多个请求共享该回答，不会逐条单独回复。
